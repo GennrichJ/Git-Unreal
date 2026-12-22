@@ -1,0 +1,72 @@
+# On a version tag (v1.2.3): builds and tests the core, then publishes a GitHub release with
+#   Git-Unreal-<version>-Plugin.zip  the Unreal plugin as source (drop into <Project>/Plugins; Unreal builds it)
+#   gitunreal-<version>-win64.zip    the gitunreal command-line tool
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Check the plugin version matches the tag
+        shell: pwsh
+        run: |
+          $Tag = "${{ github.ref_name }}".TrimStart("v")
+          $Plugin = Get-Content Plugins/GitUnreal/GitUnreal.uplugin -Raw | ConvertFrom-Json
+          if ($Plugin.VersionName -ne $Tag) {
+            Write-Error "Tag v$Tag doesn't match VersionName $($Plugin.VersionName) in GitUnreal.uplugin"
+            exit 1
+          }
+
+      - name: Build
+        run: |
+          cmake -S . -B build -A x64
+          cmake --build build --config Release --parallel
+
+      # Check-in, sync and revert are what protect users' work, so a release always tests them: the commit tests
+      # are on, and a skipped test stops the release. The editor tests need Unreal; see Releases in AGENTS.md.
+      - name: Test
+        shell: pwsh
+        env:
+          GITUNREAL_TEST_COMMITS: '1'
+          GITUNREAL_TEST_ROOT: ${{ runner.temp }}\GitUnrealTests
+        run: |
+          build\Release\GitUnrealTests.exe | Tee-Object -Variable Output
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not ($Output -match '^\d+ passed, 0 failed, 0 skipped$')) {
+            Write-Error "Some tests were skipped."
+            exit 1
+          }
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $Version = "${{ github.ref_name }}".TrimStart("v")
+          $Stage = Join-Path $env:RUNNER_TEMP "stage"
+          New-Item -ItemType Directory -Force "$Stage/GitUnreal", "$Stage/cli" | Out-Null
+          # Plugin source only: no Binaries or Intermediate, so Unreal builds it for the user's engine version.
+          # No automation tests either: one of them connects to the project's real server.
+          robocopy Plugins/GitUnreal "$Stage/GitUnreal" /E /XD Binaries Intermediate Tests /NFL /NDL /NJH /NJS
+          if ($LASTEXITCODE -ge 8) { exit 1 }
+          Copy-Item README.md "$Stage/GitUnreal"
+          Compress-Archive -Path "$Stage/GitUnreal" -DestinationPath "Git-Unreal-$Version-Plugin.zip"
+          Copy-Item build/Release/gitunreal.exe, LICENSE "$Stage/cli"
+          Compress-Archive -Path "$Stage/cli/*" -DestinationPath "gitunreal-$Version-win64.zip"
+          exit 0
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $Version = "${{ github.ref_name }}".TrimStart("v")
+          gh release create "${{ github.ref_name }}" "Git-Unreal-$Version-Plugin.zip" "gitunreal-$Version-win64.zip" --title "Git-Unreal $Version" --generate-notes

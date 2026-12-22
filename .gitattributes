@@ -1,0 +1,6 @@
+# Every text file has LF line endings, on every platform.
+* text=auto eol=lf
+
+*.uasset binary
+*.umap   binary
+*.png    binary

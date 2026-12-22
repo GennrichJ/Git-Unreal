@@ -1,0 +1,866 @@
+// The provider driven through ISourceControlProvider, the way the editor drives it, against throwaway repositories.
+// GitUnreal.Provider.* never commits. GitUnreal.Commit.Provider.* commits and pushes to a throwaway bare
+// repository, so it only runs through Tools/RunCommitTests.ps1.
+
+#if WITH_DEV_AUTOMATION_TESTS
+
+#include "CoreMinimal.h"
+#include "GitUnrealChangelist.h"
+#include "GitUnrealMenus.h"
+#include "GitUnrealProcess.h"
+#include "GitUnrealProvider.h"
+#include "GitUnrealRepository.h"
+#include "GitUnrealSettings.h"
+#include "GitUnrealConversions.h"
+#include "GitUnrealTestSupport.h"
+#include "Async/Async.h"
+#include "Containers/Ticker.h"
+#include "HAL/FileManager.h"
+#include "HAL/PlatformFileManager.h"
+#include "ISourceControlRevision.h"
+#include "ISourceControlModule.h"
+#include "ISourceControlState.h"
+#include "Misc/AutomationTest.h"
+#include "Misc/DelayedAutoRegister.h"
+#include "Misc/FileHelper.h"
+#include "Misc/PackageName.h"
+#include "SourceControlOperations.h"
+#include "SourceControlPreferences.h"
+#include "UObject/Package.h"
+
+#include <algorithm>
+
+namespace GitUnrealProviderTestsPrivate
+{
+	/** The throwaway repositories go under the project's Saved folder. */
+	const FDelayedAutoRegisterHelper ProviderTestSetRoot(EDelayedRegisterRunPhase::EndOfEngineInit, []()
+	{
+		GitUnrealTests::SetTestsRoot(GitUnrealUe::ToStd(FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir() / TEXT("GitUnrealTests"))));
+	});
+
+	/**
+	 * Runs an operation asynchronously and ticks the engine and the provider until it completes, the way the
+	 * editor's frame loop does.
+	 */
+	ECommandResult::Type ProviderTestRun(FGitUnrealProvider& Provider, const FSourceControlOperationRef& Operation, const TArray<FString>& Files = TArray<FString>(), const FSourceControlChangelistPtr& Changelist = nullptr)
+	{
+		TOptional<ECommandResult::Type> Result;
+		Provider.Execute(Operation, Changelist, Files, EConcurrency::Asynchronous,
+			FSourceControlOperationComplete::CreateLambda([&Result](const FSourceControlOperationRef&, ECommandResult::Type InResult) { Result = InResult; }));
+		const double Start = FPlatformTime::Seconds();
+		double Last = Start;
+		while (!Result.IsSet() && FPlatformTime::Seconds() - Start < 120.0)
+		{
+			const double Now = FPlatformTime::Seconds();
+			FTSTicker::GetCoreTicker().Tick(static_cast<float>(Now - Last));
+			Last = Now;
+			Provider.Tick();
+			FPlatformProcess::Sleep(0.005f);
+		}
+		return Result.Get(ECommandResult::Failed);
+	}
+
+	FSourceControlStatePtr ProviderTestState(FGitUnrealProvider& Provider, const FString& File, bool bUpdate = true)
+	{
+		if (bUpdate)
+		{
+			ProviderTestRun(Provider, ISourceControlOperation::Create<FUpdateStatus>(), TArray<FString>{ File });
+		}
+		TArray<FSourceControlStateRef> States;
+		Provider.GetState(TArray<FString>{ File }, States, EStateCacheUsage::Use);
+		return States.Num() == 1 ? FSourceControlStatePtr(States[0]) : nullptr;
+	}
+
+	FString ProviderTestRead(const FString& Path)
+	{
+		FString Text;
+		FFileHelper::LoadFileToString(Text, *Path);
+		return Text;
+	}
+
+	/** The files in the default changelist, relative to Root, as "a|b|c". "(failed)" if it can't be read. */
+	FString ProviderTestChangelist(FGitUnrealProvider& Provider, const FString& Root, EStateCacheUsage::Type Usage = EStateCacheUsage::Use)
+	{
+		TArray<FSourceControlChangelistStateRef> States;
+		if (Provider.GetState(Provider.GetChangelists(EStateCacheUsage::Use), States, Usage) != ECommandResult::Succeeded || States.Num() != 1)
+		{
+			return TEXT("(failed)");
+		}
+		TArray<FString> Names;
+		for (const FSourceControlStateRef& File : States[0]->GetFilesStates())
+		{
+			FString Name = File->GetFilename();
+			Name.RemoveFromStart(Root + TEXT("/"));
+			Names.Add(Name);
+		}
+		return FString::Join(Names, TEXT("|"));
+	}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FGitUnrealProviderBasicTest, "GitUnreal.Provider.Basic",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FGitUnrealProviderBasicTest::RunTest(const FString& Parameters)
+{
+	using namespace GitUnrealProviderTestsPrivate;
+
+	GitUnrealTests::FTempRepo Temp;
+	if (!TestTrue(FString::Printf(TEXT("temp repo (%s)"), *GitUnrealUe::ToUe(Temp.Error)), Temp.IsValid()))
+	{
+		return false;
+	}
+	Temp.WriteFile(".gitattributes", "*.uasset lockable\n");
+	Temp.WriteFile("Notes.txt", "notes");
+	Temp.WriteFile("Content/New.uasset", "asset");
+	Temp.WriteFile("Content/Sub/Deep.txt", "deep");
+
+	FGitUnrealProvider Provider;
+	Provider.SetRepositoryPathOverride(GitUnrealUe::ToUe(Temp.Root));
+	Provider.Init();
+	if (!TestTrue(TEXT("provider available"), Provider.IsAvailable()))
+	{
+		return false;
+	}
+	TestEqual(TEXT("name"), Provider.GetName(), FName("Git-Unreal"));
+	TestTrue(TEXT("uses checkout"), Provider.UsesCheckout());
+	TestTrue(TEXT("connect"), Provider.Execute(ISourceControlOperation::Create<FConnect>()) == ECommandResult::Succeeded);
+
+	const FString Notes = GitUnrealUe::ToUe(Temp.Root) / TEXT("Notes.txt");
+	const FString Asset = GitUnrealUe::ToUe(Temp.Root) / TEXT("Content/New.uasset");
+	const FString Deep = GitUnrealUe::ToUe(Temp.Root) / TEXT("Content/Sub/Deep.txt");
+
+	FSourceControlStatePtr State = ProviderTestState(Provider, Notes);
+	TestTrue(TEXT("untracked file can be added"), State.IsValid() && State->CanAdd() && !State->IsSourceControlled());
+
+	// A folder request reports the files under it.
+	Provider.Execute(ISourceControlOperation::Create<FUpdateStatus>(), TArray<FString>{ GitUnrealUe::ToUe(Temp.Root) / TEXT("Content") });
+	State = ProviderTestState(Provider, Deep, false);
+	TestTrue(TEXT("file in an untracked folder reported by a folder request"), State.IsValid() && State->CanAdd());
+
+	// Mark for add, then revert: the file is unstaged and stays on disk.
+	TestTrue(TEXT("mark for add"), Provider.Execute(ISourceControlOperation::Create<FMarkForAdd>(), TArray<FString>{ Notes, Asset }) == ECommandResult::Succeeded);
+	State = ProviderTestState(Provider, Notes, false);
+	TestTrue(TEXT("added"), State.IsValid() && State->IsAdded() && State->IsSourceControlled() && State->CanCheckIn());
+	State = ProviderTestState(Provider, Asset, false);
+	TestTrue(TEXT("new lockable file: added, editable, no checkout needed"), State.IsValid() && State->IsAdded() && State->CanEdit() && !State->CanCheckout() && State->CanCheckIn());
+
+	// Without a lock server a lockable file is an ordinary file: no checkout is offered, and one that arrives
+	// anyway fails rather than reporting a lock it didn't take.
+	AddExpectedError(TEXT("no Git LFS lock server"), EAutomationExpectedErrorFlags::Contains, 0);
+	TestTrue(TEXT("check out without a lock server fails"), Provider.Execute(ISourceControlOperation::Create<FCheckOut>(), TArray<FString>{ Asset }) == ECommandResult::Failed);
+	State = ProviderTestState(Provider, Asset, false);
+	TestTrue(TEXT("still added, no checkout offered"), State.IsValid() && State->IsAdded() && !State->CanCheckout());
+
+	TestTrue(TEXT("revert"), Provider.Execute(ISourceControlOperation::Create<FRevert>(), TArray<FString>{ Notes }) == ECommandResult::Succeeded);
+	State = ProviderTestState(Provider, Notes, false);
+	TestTrue(TEXT("untracked again"), State.IsValid() && State->CanAdd());
+	// The editor preference decides whether reverting a new file deletes it (it is backed up either way).
+	TestEqual(TEXT("new file kept or deleted as the preference says"), IFileManager::Get().FileExists(*Notes), !USourceControlPreferences::ShouldDeleteNewFilesOnRevert());
+
+	// Files outside the repository are unknown, not errors.
+	State = ProviderTestState(Provider, FPaths::ConvertRelativePathToFull(FPaths::EngineDir() / TEXT("Config/BaseEngine.ini")));
+	TestTrue(TEXT("outside the repository: unknown"), State.IsValid() && State->IsUnknown());
+
+	// An operation on one must fail, not succeed without doing anything.
+	{
+		const FString OutsideFile = FPaths::ConvertRelativePathToFull(FPaths::EngineDir() / TEXT("Config/BaseEngine.ini"));
+		AddExpectedError(TEXT("is not a file in the repository"), EAutomationExpectedErrorFlags::Contains, 0);
+		TestTrue(TEXT("check out outside the repository fails"), Provider.Execute(ISourceControlOperation::Create<FCheckOut>(), TArray<FString>{ OutsideFile }) == ECommandResult::Failed);
+		TestTrue(TEXT("mark for add fails as a whole"), Provider.Execute(ISourceControlOperation::Create<FMarkForAdd>(), TArray<FString>{ Deep, OutsideFile }) == ECommandResult::Failed);
+		State = ProviderTestState(Provider, Deep);
+		TestTrue(TEXT("nothing was added"), State.IsValid() && State->CanAdd());
+	}
+
+	TestFalse(TEXT("copy not supported"), Provider.CanExecuteOperation(ISourceControlOperation::Create<FCopy>()));
+	AddExpectedError(TEXT("is not supported by Git-Unreal"), EAutomationExpectedErrorFlags::Contains, 1);
+	TestTrue(TEXT("unsupported operation fails cleanly"), Provider.Execute(ISourceControlOperation::Create<FCopy>(), TArray<FString>{ Notes }) == ECommandResult::Failed);
+
+	// Asynchronous operations complete through Tick.
+	bool bCompleted = false;
+	Provider.Execute(ISourceControlOperation::Create<FUpdateStatus>(), TArray<FString>{ Notes }, EConcurrency::Asynchronous,
+		FSourceControlOperationComplete::CreateLambda([&bCompleted](const FSourceControlOperationRef&, ECommandResult::Type) { bCompleted = true; }));
+	const double Start = FPlatformTime::Seconds();
+	while (!bCompleted && FPlatformTime::Seconds() - Start < 30.0)
+	{
+		Provider.Tick();
+		FPlatformProcess::Sleep(0.01f);
+	}
+	TestTrue(TEXT("async completion"), bCompleted);
+
+	Provider.Close();
+	TestFalse(TEXT("closed"), Provider.IsAvailable());
+
+	// Credentials in a remote's URL are never shown (the status text also goes into bug reports).
+	Temp.Git({ "remote", "add", "origin", "https://someone:SecretToken@example.invalid/org/repo.git" });
+	{
+		FGitUnrealProvider WithToken;
+		WithToken.SetRepositoryPathOverride(GitUnrealUe::ToUe(Temp.Root));
+		WithToken.Init(false);
+		const FString StatusText = WithToken.GetStatusText().ToString();
+		TestTrue(TEXT("remote shown"), StatusText.Contains(TEXT("https://example.invalid/org/repo.git")));
+		TestFalse(TEXT("token not shown"), StatusText.Contains(TEXT("SecretToken")));
+		WithToken.Close();
+	}
+	Temp.Git({ "remote", "remove", "origin" });
+
+	// lfs.url alone (no remote) is enough to enable locking, as it is for git-lfs. Init makes no network calls.
+	Temp.Git({ "config", "lfs.url", "http://localhost:1/info/lfs" });
+	FGitUnrealProvider WithLfsUrl;
+	WithLfsUrl.SetRepositoryPathOverride(GitUnrealUe::ToUe(Temp.Root));
+	WithLfsUrl.Init(false);
+	TestTrue(FString::Printf(TEXT("locking from lfs.url (%s)"), *WithLfsUrl.GetStatusText().ToString()), !WithLfsUrl.GetStatusText().ToString().Contains(TEXT("Locking: off")));
+	WithLfsUrl.Close();
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FGitUnrealProviderGameThreadWorkTest, "GitUnreal.Provider.GameThreadWork",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FGitUnrealProviderGameThreadWorkTest::RunTest(const FString& Parameters)
+{
+	FGitUnrealProvider Provider;
+
+	// Nobody ticks the provider in time: the waiter gives up, and the work must not run afterwards.
+	bool bLateRan = false;
+	TFuture<bool> TimedOut = Async(EAsyncExecution::Thread, [&Provider, &bLateRan]()
+	{
+		return Provider.RunOnGameThreadAndWait([&bLateRan]() { bLateRan = true; }, 0.2);
+	});
+	TestFalse(TEXT("gave up"), TimedOut.Get());
+	Provider.Tick();
+	TestFalse(TEXT("abandoned work never runs"), bLateRan);
+
+	// Work that already started is waited for, even past the time limit.
+	bool bFinished = false;
+	TFuture<bool> Slow = Async(EAsyncExecution::Thread, [&Provider, &bFinished]()
+	{
+		return Provider.RunOnGameThreadAndWait([&bFinished]() { FPlatformProcess::Sleep(2.0f); bFinished = true; }, 1.0);
+	});
+	while (!Slow.IsReady())
+	{
+		Provider.Tick();
+		FPlatformProcess::Sleep(0.005f);
+	}
+	TestTrue(TEXT("waited for running work"), Slow.Get() && bFinished);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FGitUnrealProviderChangelistTest, "GitUnreal.Provider.Changelist",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FGitUnrealProviderChangelistTest::RunTest(const FString& Parameters)
+{
+	using namespace GitUnrealProviderTestsPrivate;
+
+	// What belongs in it, for the states a repository without commits can't produce.
+	{
+		auto Belongs = [](EGitUnrealWorkingState State, bool bLockedByUs = false, bool bUnpushed = false, const TCHAR* Owner = TEXT(""), bool bNotAtHead = false)
+		{
+			FGitUnrealFileData Data;
+			Data.State = State;
+			Data.bLockedByUs = bLockedByUs;
+			Data.bUnpushed = bUnpushed;
+			Data.LockOwner = Owner;
+			Data.bNotAtHead = bNotAtHead;
+			return Data.BelongsInChangelist();
+		};
+		using EState = EGitUnrealWorkingState;
+		for (const EState State : { EState::Added, EState::Modified, EState::Deleted, EState::Renamed, EState::Conflicted })
+		{
+			TestTrue(TEXT("changed files belong"), Belongs(State));
+		}
+		TestTrue(TEXT("locked by us belongs"), Belongs(EState::Unchanged, true));
+		TestTrue(TEXT("unpushed belongs"), Belongs(EState::Unchanged, false, true));
+		TestFalse(TEXT("unchanged doesn't"), Belongs(EState::Unchanged));
+		TestFalse(TEXT("locked by someone else doesn't"), Belongs(EState::Unchanged, false, false, TEXT("someone")));
+		TestFalse(TEXT("out of date doesn't"), Belongs(EState::Unchanged, false, false, TEXT(""), true));
+		for (const EState State : { EState::Untracked, EState::Ignored, EState::Unknown })
+		{
+			TestFalse(TEXT("untracked, ignored and unknown don't, even locked"), Belongs(State, true));
+		}
+	}
+
+	GitUnrealTests::FTempRepo Temp;
+	if (!TestTrue(FString::Printf(TEXT("temp repo (%s)"), *GitUnrealUe::ToUe(Temp.Error)), Temp.IsValid()))
+	{
+		return false;
+	}
+	for (const char* File : { "A.txt", "B.txt", "C.txt", "D.txt", "Untracked.txt" })
+	{
+		Temp.WriteFile(File, "v1");
+	}
+	const FString Root = GitUnrealUe::ToUe(Temp.Root);
+	const FString A = Root / TEXT("A.txt");
+	const FString B = Root / TEXT("B.txt");
+	const FString C = Root / TEXT("C.txt");
+	const FString Untracked = Root / TEXT("Untracked.txt");
+
+	FGitUnrealProvider Provider;
+	Provider.SetRepositoryPathOverride(Root);
+	TestEqual(TEXT("not connected: no changelists"), Provider.GetChangelists(EStateCacheUsage::Use).Num(), 0);
+	Provider.Init();
+	TestTrue(TEXT("uses changelists"), Provider.UsesChangelists());
+	const TArray<FSourceControlChangelistRef> Changelists = Provider.GetChangelists(EStateCacheUsage::Use);
+	if (!TestEqual(TEXT("one changelist"), Changelists.Num(), 1))
+	{
+		return false;
+	}
+	const FSourceControlChangelistRef Default = Changelists[0];
+	TestTrue(TEXT("default, not deletable"), Default->IsDefault() && !Default->CanDelete());
+	AddExpectedError(TEXT("was refused"), EAutomationExpectedErrorFlags::Contains, 0);
+	AddExpectedError(TEXT("is not supported by Git-Unreal"), EAutomationExpectedErrorFlags::Contains, 0);
+
+	auto Revert = []() { return ISourceControlOperation::Create<FRevert>(); };
+	TestTrue(TEXT("refused before the first status read"), ProviderTestRun(Provider, Revert(), {}, Default) == ECommandResult::Failed);
+	TestTrue(TEXT("connect"), ProviderTestRun(Provider, ISourceControlOperation::Create<FConnect>()) == ECommandResult::Succeeded);
+	TestEqual(TEXT("untracked files aren't in it"), ProviderTestChangelist(Provider, Root), FString());
+	TestTrue(TEXT("empty: refused"), ProviderTestRun(Provider, Revert(), {}, Default) == ECommandResult::Failed);
+
+	// Listeners (the window) must find the new contents when they are told that states changed.
+	FString Seen;
+	const FDelegateHandle Handle = Provider.RegisterSourceControlStateChanged_Handle(FSourceControlStateChanged::FDelegate::CreateLambda([&]() { Seen = ProviderTestChangelist(Provider, Root); }));
+	TestTrue(TEXT("add A and B"), ProviderTestRun(Provider, ISourceControlOperation::Create<FMarkForAdd>(), { A, B }) == ECommandResult::Succeeded);
+	TestEqual(TEXT("added files are in it"), ProviderTestChangelist(Provider, Root), FString(TEXT("A.txt|B.txt")));
+	TestEqual(TEXT("listeners see them"), Seen, FString(TEXT("A.txt|B.txt")));
+	Temp.WriteFile("A.txt", "v2");
+	TSharedRef<FUpdatePendingChangelistsStatus> Refresh = ISourceControlOperation::Create<FUpdatePendingChangelistsStatus>();
+	Refresh->SetUpdateAllChangelists(true);
+	TestTrue(TEXT("refresh is supported"), Provider.CanExecuteOperation(Refresh));
+	TestTrue(TEXT("refresh"), ProviderTestRun(Provider, Refresh) == ECommandResult::Succeeded);
+	TestEqual(TEXT("still in it after an edit"), ProviderTestChangelist(Provider, Root), FString(TEXT("A.txt|B.txt")));
+
+	// A changelist that isn't ours.
+	const FSourceControlChangelistRef Other = MakeShared<FGitUnrealChangelist, ESPMode::ThreadSafe>();
+	TArray<FSourceControlChangelistStateRef> OtherStates;
+	TestTrue(TEXT("unknown changelist has no state"), Provider.GetState(TArray<FSourceControlChangelistRef>{ Other }, OtherStates, EStateCacheUsage::Use) == ECommandResult::Failed && OtherStates.Num() == 0);
+	TestTrue(TEXT("revert of an unknown changelist refused"), ProviderTestRun(Provider, Revert(), {}, Other) == ECommandResult::Failed);
+	TestTrue(TEXT("also with files"), ProviderTestRun(Provider, Revert(), { A }, Other) == ECommandResult::Failed);
+	TSharedRef<FUpdatePendingChangelistsStatus> RefreshOther = ISourceControlOperation::Create<FUpdatePendingChangelistsStatus>();
+	RefreshOther->SetChangelistsToUpdate(TArray<FSourceControlChangelistRef>{ Other });
+	TestTrue(TEXT("refresh of an unknown changelist refused"), ProviderTestRun(Provider, RefreshOther) == ECommandResult::Failed);
+	TestTrue(TEXT("refresh of no changelist refused"), ProviderTestRun(Provider, ISourceControlOperation::Create<FUpdatePendingChangelistsStatus>()) == ECommandResult::Failed);
+
+	// Operations the window offers that git has no counterpart for, and ones that need files.
+	const TArray<FSourceControlOperationRef> Unsupported = {
+		ISourceControlOperation::Create<FNewChangelist>(), ISourceControlOperation::Create<FEditChangelist>(), ISourceControlOperation::Create<FDeleteChangelist>(),
+		ISourceControlOperation::Create<FMoveToChangelist>(), ISourceControlOperation::Create<FShelve>(), ISourceControlOperation::Create<FUnshelve>(),
+		ISourceControlOperation::Create<FDeleteShelved>() };
+	for (const FSourceControlOperationRef& Operation : Unsupported)
+	{
+		const FString Name = Operation->GetName().ToString();
+		TestFalse(Name + TEXT(" not supported"), Provider.CanExecuteOperation(Operation));
+		TestTrue(Name + TEXT(" fails"), ProviderTestRun(Provider, Operation, { A }, Default) == ECommandResult::Failed);
+		TestTrue(Name + TEXT(" says why"), Operation->GetResultInfo().ErrorMessages.Num() > 0);
+	}
+	TestTrue(TEXT("check out needs files"), ProviderTestRun(Provider, ISourceControlOperation::Create<FCheckOut>(), {}, Default) == ECommandResult::Failed);
+	TestEqual(TEXT("nothing changed"), ProviderTestChangelist(Provider, Root, EStateCacheUsage::ForceUpdate), FString(TEXT("A.txt|B.txt")));
+
+	// The files a submit from the window would pick.
+	{
+		TArray<FString> Files;
+		FText Error;
+		TestTrue(TEXT("added file can be submitted"), GitUnrealMenus::GetFilesToSubmit(Provider, { A }, Files, Error) && Files.Num() == 1);
+		TestFalse(TEXT("nothing to submit"), GitUnrealMenus::GetFilesToSubmit(Provider, { Untracked }, Files, Error));
+		TestTrue(TEXT("and says so"), Files.Num() == 0 && !Error.IsEmpty());
+	}
+
+	// C arrives while the caller is still busy (no frame in between, as under the submit dialog): the
+	// changelist stays as it was shown, and reverting it doesn't touch C.
+	TestTrue(TEXT("add C"), Provider.Execute(ISourceControlOperation::Create<FMarkForAdd>(), TArray<FString>{ C }) == ECommandResult::Succeeded);
+	TestEqual(TEXT("contents as shown"), ProviderTestChangelist(Provider, Root), FString(TEXT("A.txt|B.txt")));
+	TestTrue(TEXT("revert the changelist"), Provider.Execute(Revert(), Default, TArray<FString>()) == ECommandResult::Succeeded);
+	Provider.Tick();
+	TestEqual(TEXT("A and B left, C arrived"), ProviderTestChangelist(Provider, Root), FString(TEXT("C.txt")));
+	TestEqual(TEXT("listeners were told"), Seen, FString(TEXT("C.txt")));
+	const FSourceControlStatePtr StateC = ProviderTestState(Provider, C);
+	TestTrue(TEXT("C is still added"), StateC.IsValid() && StateC->IsAdded());
+
+	// ForceUpdate notices changes made outside the editor.
+	Temp.Git({ "add", "D.txt" });
+	TestEqual(TEXT("force update"), ProviderTestChangelist(Provider, Root, EStateCacheUsage::ForceUpdate), FString(TEXT("C.txt|D.txt")));
+
+	Provider.UnregisterSourceControlStateChanged_Handle(Handle);
+	Provider.Close();
+	TestTrue(TEXT("closed: no state"), ProviderTestChangelist(Provider, Root) == TEXT("(failed)"));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FGitUnrealProviderRevertUnchangedTest, "GitUnreal.Provider.RevertUnchanged",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FGitUnrealProviderRevertUnchangedTest::RunTest(const FString& Parameters)
+{
+	using namespace GitUnrealProviderTestsPrivate;
+
+	GitUnrealTests::FTempRepo Temp;
+	GitUnrealTests::FMockLfsServer Server;
+	if (!TestTrue(TEXT("setup"), Temp.IsValid() && Server.Start()))
+	{
+		return false;
+	}
+	// Without commits, an ignored file is the way to get one git sees no changes in.
+	Temp.WriteFile(".gitattributes", "*.uasset lockable\n*.dat lockable\n");
+	Temp.WriteFile(".gitignore", "Clean.uasset\nUnsaved.dat\n");
+	for (const char* File : { "Content/Clean.uasset", "Mounted/Unsaved.dat", "Content/Added.uasset" })
+	{
+		Temp.WriteFile(File, "v1");
+	}
+	Temp.Git({ "add", "Content/Added.uasset" });
+	Temp.Git({ "config", "lfs.url", Server.EndpointUrl() });
+	const FString Root = GitUnrealUe::ToUe(Temp.Root);
+	const FString Clean = Root / TEXT("Content/Clean.uasset");
+	const FString Unsaved = Root / TEXT("Mounted/Unsaved.dat");
+	const FString Added = Root / TEXT("Content/Added.uasset");
+
+	FGitUnrealProvider Provider;
+	Provider.SetRepositoryPathOverride(Root);
+	Provider.Init();
+	TestTrue(TEXT("connect"), ProviderTestRun(Provider, ISourceControlOperation::Create<FConnect>()) == ECommandResult::Succeeded);
+	TestTrue(TEXT("check out"), ProviderTestRun(Provider, ISourceControlOperation::Create<FCheckOut>(), { Clean, Unsaved, Added }) == ECommandResult::Succeeded);
+	TestEqual(TEXT("three locks"), Server.LockCount(), 3);
+
+	// The editor holds a version of one of them that isn't saved. (Its extension keeps the asset registry from
+	// reading it, and complaining, when the folder is mounted.)
+	const FString MountRoot = TEXT("/GitUnrealTestMount/");
+	const FString MountFolder = Root / TEXT("Mounted/");
+	FPackageName::RegisterMountPoint(MountRoot, MountFolder);
+	UPackage* Package = CreatePackage(*(MountRoot + TEXT("Unsaved")));
+	Package->SetDirtyFlag(true);
+
+	TestTrue(TEXT("supported"), Provider.CanExecuteOperation(ISourceControlOperation::Create<FRevertUnchanged>()));
+	TestTrue(TEXT("revert unchanged"), ProviderTestRun(Provider, ISourceControlOperation::Create<FRevertUnchanged>(), { Clean, Unsaved, Added }) == ECommandResult::Succeeded);
+	IPlatformFile& PlatformFile = FPlatformFileManager::Get().GetPlatformFile();
+	TestEqual(TEXT("only the unchanged file's lock is released"), Server.LockCount(), 2);
+	TestTrue(TEXT("it is read-only again"), PlatformFile.IsReadOnly(*Clean));
+	TestFalse(TEXT("the unsaved one stays writable"), PlatformFile.IsReadOnly(*Unsaved));
+	TestFalse(TEXT("the added one stays writable"), PlatformFile.IsReadOnly(*Added));
+
+	// Saved again (or closed) without changes.
+	Package->SetDirtyFlag(false);
+	Package->MarkAsGarbage();
+	FPackageName::UnRegisterMountPoint(MountRoot, MountFolder);
+	TestTrue(TEXT("again, by changelist"), ProviderTestRun(Provider, ISourceControlOperation::Create<FRevertUnchanged>(), {}, Provider.GetChangelists(EStateCacheUsage::Use)[0]) == ECommandResult::Succeeded);
+	TestEqual(TEXT("the changelist holds only the added file, which has changes"), Server.LockCount(), 2);
+	TestTrue(TEXT("again, by file"), ProviderTestRun(Provider, ISourceControlOperation::Create<FRevertUnchanged>(), { Unsaved }) == ECommandResult::Succeeded);
+	TestEqual(TEXT("released"), Server.LockCount(), 1);
+	TestEqual(TEXT("content untouched"), ProviderTestRead(Added), FString(TEXT("v1")));
+
+	Provider.Close();
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FGitUnrealProviderSettingsTest, "GitUnreal.Provider.Settings",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FGitUnrealProviderSettingsTest::RunTest(const FString& Parameters)
+{
+	UGitUnrealSettings* Settings = GetMutableDefault<UGitUnrealSettings>();
+	const int32 Previous = Settings->BackgroundFetchMinutes;
+	Settings->BackgroundFetchMinutes = 7;
+	TestEqual(TEXT("minutes to seconds"), FGitUnrealProvider::GetBackgroundRefreshSetting(), 420.0);
+	Settings->BackgroundFetchMinutes = 0;
+	TestEqual(TEXT("0 is off"), FGitUnrealProvider::GetBackgroundRefreshSetting(), 0.0);
+	Settings->BackgroundFetchMinutes = -3; // written into the ini file by hand
+	TestEqual(TEXT("negative is off"), FGitUnrealProvider::GetBackgroundRefreshSetting(), 0.0);
+	Settings->BackgroundFetchMinutes = Previous;
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FGitUnrealProviderRegisteredTest, "GitUnreal.Provider.Registered",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FGitUnrealProviderRegisteredTest::RunTest(const FString& Parameters)
+{
+	// The editor finds the provider by name, as the Revision Control settings dialog does. The host project
+	// is itself a git repository, so the provider connects to it; nothing is changed in it.
+	ISourceControlModule& Module = ISourceControlModule::Get();
+	const FName Previous = Module.GetProvider().GetName();
+	Module.SetProvider("Git-Unreal");
+	ISourceControlProvider& Provider = Module.GetProvider();
+	TestEqual(TEXT("active provider"), Provider.GetName(), FName("Git-Unreal"));
+	Provider.Init();
+	TestTrue(TEXT("available in the host project"), Provider.IsAvailable());
+
+	const FString ProjectFile = FPaths::ConvertRelativePathToFull(FPaths::GetProjectFilePath());
+	const FSourceControlStatePtr State = Provider.GetState(ProjectFile, EStateCacheUsage::ForceUpdate);
+	TestTrue(TEXT("project file is under revision control"), State.IsValid() && State->IsSourceControlled());
+
+	Module.SetProvider(Previous);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FGitUnrealProviderCommitTest, "GitUnreal.Commit.Provider.Workflow",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FGitUnrealProviderCommitTest::RunTest(const FString& Parameters)
+{
+	using namespace GitUnrealProviderTestsPrivate;
+	if (!GitUnrealTests::AreCommitTestsAllowed())
+	{
+		AddWarning(TEXT("Skipped: this test creates commits. Run Tools/RunCommitTests.ps1 to run it."));
+		return true;
+	}
+
+	GitUnrealTests::FTempBareRepo Origin;
+	GitUnrealTests::FTempRepo Me;
+	GitUnrealTests::FMockLfsServer Server;
+	if (!TestTrue(TEXT("setup"), Origin.IsValid() && Me.IsValid() && Server.Start()))
+	{
+		return false;
+	}
+	Me.WriteFile(".gitattributes", "*.uasset lockable\n");
+	Me.WriteFile("Content/A.uasset", "a v1");
+	Me.WriteFile("Content/B.uasset", "b v1");
+	Me.WriteFile("Content/C.uasset", "c v1");
+	Me.WriteFile("Shared.txt", "shared v1");
+	const bool bPushed = Me.Commit("initial") && Me.AddOrigin(Origin) && Me.PushToOrigin();
+	if (!TestTrue(FString::Printf(TEXT("initial push (%s)"), *GitUnrealUe::ToUe(Me.Error)), bPushed))
+	{
+		return false;
+	}
+	// Locks go to the mock server; LFS content isn't used in this test.
+	Me.Git({ "config", "lfs.url", Server.EndpointUrl() });
+	IPlatformFile& PlatformFile = FPlatformFileManager::Get().GetPlatformFile();
+	for (const TCHAR* File : { TEXT("Content/A.uasset"), TEXT("Content/B.uasset"), TEXT("Content/C.uasset") })
+	{
+		PlatformFile.SetReadOnly(*(GitUnrealUe::ToUe(Me.Root) / File), true);
+	}
+	GitUnrealTests::FTempRepo Teammate(Origin);
+	if (!TestTrue(FString::Printf(TEXT("teammate (%s)"), *GitUnrealUe::ToUe(Teammate.Error)), Teammate.IsValid()))
+	{
+		return false;
+	}
+
+	FGitUnrealProvider Provider;
+	Provider.SetRepositoryPathOverride(GitUnrealUe::ToUe(Me.Root));
+	Provider.Init();
+	TestTrue(TEXT("connect"), ProviderTestRun(Provider, ISourceControlOperation::Create<FConnect>()) == ECommandResult::Succeeded);
+	const FString A = GitUnrealUe::ToUe(Me.Root) / TEXT("Content/A.uasset");
+	const FString B = GitUnrealUe::ToUe(Me.Root) / TEXT("Content/B.uasset");
+	const FString C = GitUnrealUe::ToUe(Me.Root) / TEXT("Content/C.uasset");
+	const FString Shared = GitUnrealUe::ToUe(Me.Root) / TEXT("Shared.txt");
+
+	FSourceControlStatePtr State = ProviderTestState(Provider, A);
+	TestTrue(TEXT("A can be checked out"), State.IsValid() && State->CanCheckout() && !State->IsCheckedOut() && !State->CanEdit());
+
+	// Check out, edit, check in.
+	TestTrue(TEXT("check out A"), ProviderTestRun(Provider, ISourceControlOperation::Create<FCheckOut>(), TArray<FString>{ A }) == ECommandResult::Succeeded);
+	State = ProviderTestState(Provider, A, false);
+	TestTrue(TEXT("A checked out"), State.IsValid() && State->IsCheckedOut() && State->CanEdit() && !State->CanCheckout());
+	TestFalse(TEXT("A writable"), PlatformFile.IsReadOnly(*A));
+	Me.WriteFile("Content/A.uasset", "a v2");
+	const TSharedRef<FCheckIn> CheckIn = ISourceControlOperation::Create<FCheckIn>();
+	CheckIn->SetDescription(FText::FromString(TEXT("A v2 from the provider")));
+	TestTrue(TEXT("check in A"), ProviderTestRun(Provider, CheckIn, TArray<FString>{ A }) == ECommandResult::Succeeded);
+	TestTrue(TEXT("success message"), CheckIn->GetSuccessMessage().ToString().Contains(TEXT("Checked in")));
+	State = ProviderTestState(Provider, A, false);
+	TestTrue(TEXT("A released and clean"), State.IsValid() && !State->IsCheckedOut() && !State->IsModified() && State->CanCheckout());
+	TestTrue(TEXT("A read-only"), PlatformFile.IsReadOnly(*A));
+
+	// Someone else's lock.
+	Server.AddForeignLock("Content/B.uasset", "someone else");
+	ProviderTestRun(Provider, ISourceControlOperation::Create<FUpdateStatus>(), TArray<FString>{ B }); // the cache may be fresh; force below
+	{
+		const TSharedRef<FUpdateStatus> Update = ISourceControlOperation::Create<FUpdateStatus>();
+		Update->SetForceUpdate(true);
+		ProviderTestRun(Provider, Update, TArray<FString>{ B });
+	}
+	State = ProviderTestState(Provider, B, false);
+	FString Who;
+	TestTrue(TEXT("B checked out by someone else"), State.IsValid() && State->IsCheckedOutOther(&Who) && Who == TEXT("someone else") && !State->CanCheckout());
+	AddExpectedError(TEXT("locked by someone else"), EAutomationExpectedErrorFlags::Contains, 0); // the refusal is logged
+	TestTrue(TEXT("deleting B refused"), ProviderTestRun(Provider, ISourceControlOperation::Create<FDelete>(), TArray<FString>{ B }) == ECommandResult::Failed);
+	TestTrue(TEXT("B still there"), IFileManager::Get().FileExists(*B));
+
+	// The server moves on: C is out of date, can't be checked out until synced. The teammate first pulls our
+	// check-in, as a real teammate would, or the server rejects their push.
+	TestTrue("teammate pull", Teammate.Repository->RunGit({ "pull", "-q", "--no-rebase" }, true).Succeeded());
+	PlatformFile.SetReadOnly(*(GitUnrealUe::ToUe(Teammate.Root) / TEXT("Content/C.uasset")), false);
+	Teammate.WriteFile("Content/C.uasset", "c v2, teammate");
+	const bool bTeammatePushed = Teammate.Commit("teammate C") && Teammate.PushToOrigin();
+	if (!TestTrue(FString::Printf(TEXT("teammate push (%s)"), *GitUnrealUe::ToUe(Teammate.Error)), bTeammatePushed))
+	{
+		return false;
+	}
+	AddExpectedError(TEXT("sync before checking out"), EAutomationExpectedErrorFlags::Contains, 0); // the refusal is logged
+	TestTrue(TEXT("check out of stale C refused"), ProviderTestRun(Provider, ISourceControlOperation::Create<FCheckOut>(), TArray<FString>{ C }) == ECommandResult::Failed);
+	State = ProviderTestState(Provider, C, false);
+	TestTrue(TEXT("C not current"), State.IsValid() && !State->IsCurrent() && !State->CanCheckout());
+	TestTrue(TEXT("provider knows it's behind"), Provider.IsAtLatestRevision().IsSet() && !Provider.IsAtLatestRevision().GetValue());
+
+	TestTrue(TEXT("sync"), ProviderTestRun(Provider, ISourceControlOperation::Create<FSync>(), TArray<FString>{ C }) == ECommandResult::Succeeded);
+	TestEqual(TEXT("C updated"), ProviderTestRead(C), FString(TEXT("c v2, teammate")));
+	State = ProviderTestState(Provider, C, false);
+	TestTrue(TEXT("C current after sync"), State.IsValid() && State->IsCurrent() && State->CanCheckout());
+	TestTrue(TEXT("at latest"), Provider.IsAtLatestRevision().IsSet() && Provider.IsAtLatestRevision().GetValue());
+
+	// A check-in whose push fails: the file stays checked out, has no changes, and is offered for check-in,
+	// which pushes the earlier commit and releases the lock.
+	TestTrue(TEXT("check out C"), ProviderTestRun(Provider, ISourceControlOperation::Create<FCheckOut>(), TArray<FString>{ C }) == ECommandResult::Succeeded);
+	Me.WriteFile("Content/C.uasset", "c v3, mine");
+	{
+		FGitProcess::SetFaultHook([](const std::vector<std::string>& Arguments)
+		{
+			FGitProcessFault Fault;
+			Fault.KillAfterSeconds = std::find(Arguments.begin(), Arguments.end(), "push") != Arguments.end() ? 0.0 : -1.0;
+			return Fault;
+		});
+		ON_SCOPE_EXIT { FGitProcess::SetFaultHook(nullptr); };
+		const TSharedRef<FCheckIn> Failing = ISourceControlOperation::Create<FCheckIn>();
+		Failing->SetDescription(FText::FromString(TEXT("C v3")));
+		AddExpectedError(TEXT("locks are kept"), EAutomationExpectedErrorFlags::Contains, 0);
+		TestTrue(TEXT("check-in with a failed push fails"), ProviderTestRun(Provider, Failing, TArray<FString>{ C }) == ECommandResult::Failed);
+	}
+	State = ProviderTestState(Provider, C);
+	TestTrue(TEXT("C: checked out, no changes, can be checked in"), State.IsValid() && State->IsCheckedOut() && !State->IsModified() && State->CanCheckIn());
+	TestTrue(TEXT("C: tooltip says it isn't on the server"), State.IsValid() && State->GetDisplayTooltip().ToString().Contains(TEXT("not on the server")));
+	{
+		const TSharedRef<FCheckIn> Retry = ISourceControlOperation::Create<FCheckIn>();
+		Retry->SetDescription(FText::FromString(TEXT("C v3 again")));
+		TestTrue(TEXT("checking C in again pushes it"), ProviderTestRun(Provider, Retry, TArray<FString>{ C }) == ECommandResult::Succeeded);
+	}
+	State = ProviderTestState(Provider, C, false);
+	TestTrue(TEXT("C released and clean"), State.IsValid() && !State->IsCheckedOut() && !State->CanCheckIn() && State->CanCheckout());
+
+	// "Keep Files Checked Out" in the submit dialog.
+	TestTrue(TEXT("check out C to keep it"), ProviderTestRun(Provider, ISourceControlOperation::Create<FCheckOut>(), TArray<FString>{ C }) == ECommandResult::Succeeded);
+	TestTrue(TEXT("edit C"), FFileHelper::SaveStringToFile(TEXT("c, kept checked out"), *C));
+	{
+		const TSharedRef<FCheckIn> Keeping = ISourceControlOperation::Create<FCheckIn>();
+		Keeping->SetDescription(FText::FromString(TEXT("C, kept")));
+		Keeping->SetKeepCheckedOut(true);
+		TestTrue(TEXT("check in and keep"), ProviderTestRun(Provider, Keeping, TArray<FString>{ C }) == ECommandResult::Succeeded);
+	}
+	State = ProviderTestState(Provider, C, false);
+	TestTrue(TEXT("C clean but still checked out"), State.IsValid() && State->IsCheckedOut() && !State->IsModified());
+	TestFalse(TEXT("C still writable"), IPlatformFile::GetPlatformPhysical().IsReadOnly(*C));
+	TestTrue(TEXT("revert releases C"), ProviderTestRun(Provider, ISourceControlOperation::Create<FRevert>(), TArray<FString>{ C }) == ECommandResult::Succeeded);
+	State = ProviderTestState(Provider, C, false);
+	TestTrue(TEXT("C released"), State.IsValid() && !State->IsCheckedOut());
+
+	// Delete and revert a plain file.
+	TestTrue(TEXT("delete Shared.txt"), ProviderTestRun(Provider, ISourceControlOperation::Create<FDelete>(), TArray<FString>{ Shared }) == ECommandResult::Succeeded);
+	State = ProviderTestState(Provider, Shared, false);
+	TestTrue(TEXT("marked deleted"), State.IsValid() && State->IsDeleted());
+	TestTrue(TEXT("revert delete"), ProviderTestRun(Provider, ISourceControlOperation::Create<FRevert>(), TArray<FString>{ Shared }) == ECommandResult::Succeeded);
+	TestEqual(TEXT("Shared.txt back"), ProviderTestRead(Shared), FString(TEXT("shared v1")));
+
+	// History and diff against the depot.
+	{
+		const TSharedRef<FUpdateStatus> Update = ISourceControlOperation::Create<FUpdateStatus>();
+		Update->SetUpdateHistory(true);
+		ProviderTestRun(Provider, Update, TArray<FString>{ A });
+	}
+	State = ProviderTestState(Provider, A, false);
+	TestTrue(TEXT("history of A has 2 commits"), State.IsValid() && State->GetHistorySize() == 2);
+	if (State.IsValid() && State->GetHistorySize() == 2)
+	{
+		const TSharedPtr<ISourceControlRevision, ESPMode::ThreadSafe> Latest = State->GetHistoryItem(0);
+		TestEqual(TEXT("latest description"), Latest->GetDescription(), FString(TEXT("A v2 from the provider")));
+		FString TempFile;
+		TestTrue(TEXT("get old revision"), State->GetHistoryItem(1)->Get(TempFile));
+		TestEqual(TEXT("old revision content"), ProviderTestRead(TempFile), FString(TEXT("a v1")));
+		IFileManager::Get().Delete(*TempFile);
+	}
+
+	// History follows a rename (a local commit; nothing is pushed).
+	Me.Git({ "mv", "Shared.txt", "Moved.txt" });
+	if (TestTrue(FString::Printf(TEXT("rename commit (%s)"), *GitUnrealUe::ToUe(Me.Error)), Me.Commit("rename Shared.txt")))
+	{
+		const FString Moved = GitUnrealUe::ToUe(Me.Root) / TEXT("Moved.txt");
+		const TSharedRef<FUpdateStatus> Update = ISourceControlOperation::Create<FUpdateStatus>();
+		Update->SetUpdateHistory(true);
+		ProviderTestRun(Provider, Update, TArray<FString>{ Moved });
+		State = ProviderTestState(Provider, Moved, false);
+		TestTrue(TEXT("history of the renamed file reaches back past the rename"), State.IsValid() && State->GetHistorySize() == 2);
+		if (State.IsValid() && State->GetHistorySize() == 2)
+		{
+			TestEqual(TEXT("rename shows as a move"), State->GetHistoryItem(0)->GetAction(), FString(TEXT("branch")));
+			FString TempFile;
+			TestTrue(TEXT("get the revision from before the rename"), State->GetHistoryItem(1)->Get(TempFile));
+			TestEqual(TEXT("content under the old name"), ProviderTestRead(TempFile), FString(TEXT("shared v1")));
+			IFileManager::Get().Delete(*TempFile);
+		}
+	}
+
+	Provider.Close();
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FGitUnrealProviderChangelistCommitTest, "GitUnreal.Commit.Provider.Changelist",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FGitUnrealProviderChangelistCommitTest::RunTest(const FString& Parameters)
+{
+	using namespace GitUnrealProviderTestsPrivate;
+	if (!GitUnrealTests::AreCommitTestsAllowed())
+	{
+		AddWarning(TEXT("Skipped: this test creates commits. Run Tools/RunCommitTests.ps1 to run it."));
+		return true;
+	}
+
+	GitUnrealTests::FTempBareRepo Origin;
+	GitUnrealTests::FTempRepo Me;
+	GitUnrealTests::FMockLfsServer Server;
+	if (!TestTrue(TEXT("setup"), Origin.IsValid() && Me.IsValid() && Server.Start()))
+	{
+		return false;
+	}
+	Me.WriteFile(".gitattributes", "*.uasset lockable\n");
+	for (const char* File : { "A.uasset", "B.uasset", "Deleted.txt", "Later.txt", "Plain.txt" })
+	{
+		Me.WriteFile(File, "v1");
+	}
+	const bool bPushed = Me.Commit("initial") && Me.AddOrigin(Origin) && Me.PushToOrigin();
+	if (!TestTrue(FString::Printf(TEXT("initial push (%s)"), *GitUnrealUe::ToUe(Me.Error)), bPushed))
+	{
+		return false;
+	}
+	Me.Git({ "config", "lfs.url", Server.EndpointUrl() });
+	Server.AddForeignLock("B.uasset", "someone else");
+	const FString Root = GitUnrealUe::ToUe(Me.Root);
+	const FString A = Root / TEXT("A.uasset");
+	const FString Deleted = Root / TEXT("Deleted.txt");
+	const FString Plain = Root / TEXT("Plain.txt");
+
+	FGitUnrealProvider Provider;
+	Provider.SetRepositoryPathOverride(Root);
+	Provider.Init();
+	TestTrue(TEXT("connect"), ProviderTestRun(Provider, ISourceControlOperation::Create<FConnect>()) == ECommandResult::Succeeded);
+	TestEqual(TEXT("empty; someone else's lock isn't in it"), ProviderTestChangelist(Provider, Root), FString());
+	const FSourceControlChangelistRef Default = Provider.GetChangelists(EStateCacheUsage::Use)[0];
+	auto MakeCheckIn = [](const TCHAR* Description)
+	{
+		const TSharedRef<FCheckIn> Operation = ISourceControlOperation::Create<FCheckIn>();
+		Operation->SetDescription(FText::FromString(Description));
+		return Operation;
+	};
+
+	// Check out, modify, and revert through the changelist: gone from it, and the lock is released.
+	TestTrue(TEXT("check out A"), ProviderTestRun(Provider, ISourceControlOperation::Create<FCheckOut>(), { A }) == ECommandResult::Succeeded);
+	TestEqual(TEXT("checked out is in it"), ProviderTestChangelist(Provider, Root), FString(TEXT("A.uasset")));
+	Me.WriteFile("A.uasset", "v2");
+	TestTrue(TEXT("revert"), ProviderTestRun(Provider, ISourceControlOperation::Create<FRevert>(), {}, Default) == ECommandResult::Succeeded);
+	TestEqual(TEXT("empty after the revert"), ProviderTestChangelist(Provider, Root), FString());
+	TestEqual(TEXT("A is back"), ProviderTestRead(A), FString(TEXT("v1")));
+	TestEqual(TEXT("only the other lock is left"), Server.LockCount(), 1);
+
+	// Submit it without a file list, while a file it didn't show has changed.
+	TestTrue(TEXT("check out A again"), ProviderTestRun(Provider, ISourceControlOperation::Create<FCheckOut>(), { A }) == ECommandResult::Succeeded);
+	Me.WriteFile("A.uasset", "v2");
+	Me.WriteFile("New.txt", "new");
+	TestTrue(TEXT("add"), ProviderTestRun(Provider, ISourceControlOperation::Create<FMarkForAdd>(), { Root / TEXT("New.txt") }) == ECommandResult::Succeeded);
+	TestTrue(TEXT("delete"), ProviderTestRun(Provider, ISourceControlOperation::Create<FDelete>(), { Deleted }) == ECommandResult::Succeeded);
+	TestEqual(TEXT("modified, new and deleted"), ProviderTestChangelist(Provider, Root), FString(TEXT("A.uasset|Deleted.txt|New.txt")));
+	Me.WriteFile("Later.txt", "v2, not shown");
+	TestTrue(TEXT("submit the changelist"), ProviderTestRun(Provider, MakeCheckIn(TEXT("changelist")), {}, Default) == ECommandResult::Succeeded);
+	TestEqual(TEXT("only the unseen file is left"), ProviderTestChangelist(Provider, Root), FString(TEXT("Later.txt")));
+	TestEqual(TEXT("lock released"), Server.LockCount(), 1);
+	const FGitProcessResult Committed = Me.Repository->RunGit({ "show", "--name-only", "--format=", "origin/main" });
+	TestEqual(TEXT("exactly the shown files were pushed"), GitUnrealUe::ToUe(Committed.StdOutString()).TrimStartAndEnd().Replace(TEXT("\n"), TEXT("|")), FString(TEXT("A.uasset|Deleted.txt|New.txt")));
+	TestTrue(TEXT("revert Later.txt"), ProviderTestRun(Provider, ISourceControlOperation::Create<FRevert>(), {}, Default) == ECommandResult::Succeeded);
+
+	// Changed without a checkout: a submit of selected files says so instead of leaving it out.
+	IPlatformFile::GetPlatformPhysical().SetReadOnly(*A, false);
+	Me.WriteFile("A.uasset", "v3");
+	Me.WriteFile("Plain.txt", "v2");
+	ProviderTestRun(Provider, ISourceControlOperation::Create<FUpdateStatus>());
+	{
+		TArray<FString> Files;
+		FText Error;
+		TestFalse(TEXT("A blocks the submit"), GitUnrealMenus::GetFilesToSubmit(Provider, { A, Plain }, Files, Error));
+		TestTrue(TEXT("names it"), Files.Num() == 0 && Error.ToString().Contains(TEXT("A.uasset")));
+	}
+	TestTrue(TEXT("revert A"), ProviderTestRun(Provider, ISourceControlOperation::Create<FRevert>(), { A }) == ECommandResult::Succeeded);
+
+	// A failed push keeps the file in the changelist; once pushed, even outside the editor, it leaves.
+	{
+		FGitProcess::SetFaultHook([](const std::vector<std::string>& Arguments)
+		{
+			FGitProcessFault Fault;
+			Fault.KillAfterSeconds = std::find(Arguments.begin(), Arguments.end(), "push") != Arguments.end() ? 0.0 : -1.0;
+			return Fault;
+		});
+		ON_SCOPE_EXIT { FGitProcess::SetFaultHook(nullptr); };
+		AddExpectedError(TEXT("not pushed"), EAutomationExpectedErrorFlags::Contains, 0);
+		AddExpectedError(TEXT("not on the server yet"), EAutomationExpectedErrorFlags::Contains, 0);
+		TestTrue(TEXT("submit with a failed push fails"), ProviderTestRun(Provider, MakeCheckIn(TEXT("plain")), {}, Default) == ECommandResult::Failed);
+	}
+	TestEqual(TEXT("unpushed is in it"), ProviderTestChangelist(Provider, Root), FString(TEXT("Plain.txt")));
+	TestTrue(TEXT("push outside the editor"), Me.PushToOrigin());
+	ProviderTestRun(Provider, ISourceControlOperation::Create<FUpdateStatus>());
+	TestEqual(TEXT("empty once pushed"), ProviderTestChangelist(Provider, Root), FString());
+
+	// Revert Unchanged on the whole changelist gives up the checkout of A, and leaves the edit alone.
+	TestTrue(TEXT("check out A again"), ProviderTestRun(Provider, ISourceControlOperation::Create<FCheckOut>(), { A }) == ECommandResult::Succeeded);
+	Me.WriteFile("Plain.txt", "an edit to keep");
+	TestEqual(TEXT("both listed"), ProviderTestChangelist(Provider, Root, EStateCacheUsage::ForceUpdate), FString(TEXT("A.uasset|Plain.txt")));
+	TestTrue(TEXT("revert unchanged"), ProviderTestRun(Provider, ISourceControlOperation::Create<FRevertUnchanged>(), {}, Provider.GetChangelists(EStateCacheUsage::Use)[0]) == ECommandResult::Succeeded);
+	TestEqual(TEXT("only the edit is left"), ProviderTestChangelist(Provider, Root), FString(TEXT("Plain.txt")));
+	TestEqual(TEXT("the edit is untouched"), ProviderTestRead(Plain), FString(TEXT("an edit to keep")));
+
+	Provider.Close();
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FGitUnrealProviderBackgroundTest, "GitUnreal.Commit.Provider.BackgroundRefresh",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FGitUnrealProviderBackgroundTest::RunTest(const FString& Parameters)
+{
+	using namespace GitUnrealProviderTestsPrivate;
+	if (!GitUnrealTests::AreCommitTestsAllowed())
+	{
+		AddWarning(TEXT("Skipped: this test creates commits. Run Tools/RunCommitTests.ps1 to run it."));
+		return true;
+	}
+
+	GitUnrealTests::FTempBareRepo Origin;
+	GitUnrealTests::FTempRepo Me;
+	GitUnrealTests::FMockLfsServer Server;
+	if (!TestTrue(TEXT("setup"), Origin.IsValid() && Me.IsValid() && Server.Start()))
+	{
+		return false;
+	}
+	Me.WriteFile(".gitattributes", "*.uasset lockable\n");
+	Me.WriteFile("Content/A.uasset", "a v1");
+	Me.WriteFile("Content/B.uasset", "b v1");
+	const bool bPushed = Me.Commit("initial") && Me.AddOrigin(Origin) && Me.PushToOrigin();
+	if (!TestTrue(FString::Printf(TEXT("initial push (%s)"), *GitUnrealUe::ToUe(Me.Error)), bPushed))
+	{
+		return false;
+	}
+	Me.Git({ "config", "lfs.url", Server.EndpointUrl() });
+	GitUnrealTests::FTempRepo Teammate(Origin);
+	if (!TestTrue(FString::Printf(TEXT("teammate (%s)"), *GitUnrealUe::ToUe(Teammate.Error)), Teammate.IsValid()))
+	{
+		return false;
+	}
+
+	FGitUnrealProvider Provider;
+	Provider.SetRepositoryPathOverride(GitUnrealUe::ToUe(Me.Root));
+	Provider.SetBackgroundRefreshSeconds(1.0);
+	Provider.Init();
+	TestTrue(TEXT("connect"), ProviderTestRun(Provider, ISourceControlOperation::Create<FConnect>()) == ECommandResult::Succeeded);
+	const FString A = GitUnrealUe::ToUe(Me.Root) / TEXT("Content/A.uasset");
+	const FString B = GitUnrealUe::ToUe(Me.Root) / TEXT("Content/B.uasset");
+	FSourceControlStatePtr StateA = ProviderTestState(Provider, A);
+	FSourceControlStatePtr StateB = ProviderTestState(Provider, B);
+	TestTrue(TEXT("both files free and current"), StateA.IsValid() && StateB.IsValid() && StateA->IsCurrent() && StateB->CanCheckout());
+
+	// A teammate pushes A and locks B. Nobody asks the provider for anything; it only ticks.
+	Teammate.WriteFile("Content/A.uasset", "a v2, teammate");
+	if (!TestTrue(TEXT("teammate push"), Teammate.Commit("teammate A") && Teammate.PushToOrigin()))
+	{
+		return false;
+	}
+	Server.AddForeignLock("Content/B.uasset", "someone else");
+	bool bSeen = false;
+	const double Start = FPlatformTime::Seconds();
+	while (!bSeen && FPlatformTime::Seconds() - Start < 30.0)
+	{
+		Provider.Tick();
+		StateA = ProviderTestState(Provider, A, false);
+		StateB = ProviderTestState(Provider, B, false);
+		bSeen = StateA.IsValid() && !StateA->IsCurrent() && StateB.IsValid() && StateB->IsCheckedOutOther();
+		FPlatformProcess::Sleep(0.01f);
+	}
+	TestTrue(TEXT("the newer version and the lock show up on their own"), bSeen);
+	TestEqual(TEXT("the working copy is untouched"), ProviderTestRead(A), FString(TEXT("a v1")));
+
+	Provider.Close();
+	return true;
+}
+
+#endif

@@ -1,0 +1,30 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "1.0.0",
+	"FriendlyName": "Git-Unreal",
+	"Description": "Git and Git LFS revision control with fast, concurrent LFS file locking.",
+	"Category": "Source Control",
+	"CreatedBy": "Jesse Gennrich",
+	"CreatedByURL": "https://github.com/GennrichJ",
+	"DocsURL": "https://github.com/GennrichJ/Git-Unreal/blob/main/Docs/Provider.md",
+	"SupportURL": "https://github.com/GennrichJ/Git-Unreal/issues",
+	"EnabledByDefault": true,
+	"CanContainContent": false,
+	"IsBetaVersion": false,
+	"Installed": false,
+	"Modules": [
+		{
+			"Name": "GitUnrealCore",
+			"Type": "Editor",
+			"LoadingPhase": "Default",
+			"PlatformAllowList": [ "Win64" ]
+		},
+		{
+			"Name": "GitUnrealEditor",
+			"Type": "Editor",
+			"LoadingPhase": "Default",
+			"PlatformAllowList": [ "Win64" ]
+		}
+	]
+}

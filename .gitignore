@@ -1,0 +1,29 @@
+# Unreal build and editor output
+Binaries/
+Intermediate/
+Saved/
+DerivedDataCache/
+.vs/
+.vscode/
+*.sln
+*.slnx
+*.VC.db
+*.opensdf
+*.sdf
+*.suo
+*.user
+*.xcodeproj
+*.xcworkspace
+
+# Plugin build output (the plugin is built from source by each consumer)
+Plugins/*/Binaries/
+Plugins/*/Intermediate/
+
+# Other editors
+.idea/
+
+# Per-user asset collections
+Content/Developers/
+
+# CMake build output
+build/

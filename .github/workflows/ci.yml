@@ -1,0 +1,51 @@
+# Builds the core with CMake (no Unreal needed) and runs its tests on every push and pull request.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  core:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Tool versions
+        run: |
+          git --version
+          git lfs version
+          cmake --version
+
+      - name: Configure
+        run: cmake -S . -B build -A x64
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      # The commit tests (GitUnreal.Commit.*) create commits in throwaway repositories under the runner's temp
+      # folder and push only to throwaway bare repositories there. A skipped test fails the job.
+      - name: Test
+        shell: pwsh
+        env:
+          GITUNREAL_TEST_COMMITS: '1'
+          GITUNREAL_TEST_ROOT: ${{ runner.temp }}\GitUnrealTests
+        run: |
+          build\Release\GitUnrealTests.exe | Tee-Object -Variable Output
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not ($Output -match '^\d+ passed, 0 failed, 0 skipped$')) {
+            Write-Error "Some tests were skipped."
+            exit 1
+          }
+
+      - name: CLI smoke test
+        run: |
+          build\Release\gitunreal.exe --version
+          build\Release\gitunreal.exe --help
+          build\Release\gitunreal.exe status --repo .
