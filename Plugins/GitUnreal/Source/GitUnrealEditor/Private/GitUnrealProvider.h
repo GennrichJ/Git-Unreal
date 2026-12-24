@@ -112,6 +112,9 @@ public:
 	/** For tests: receives what would be shown as a notification. */
 	void SetNotifyOverride(TFunction<void(const FText&)> InNotify) { NotifyOverride = MoveTemp(InNotify); }
 
+	/** For tests: whether a lighting or other editor build is running. */
+	void SetBuildRunningOverride(TFunction<bool()> InIsRunning) { BuildRunningOverride = MoveTemp(InIsRunning); }
+
 private:
 	TSharedRef<FGitUnrealState, ESPMode::ThreadSafe> GetStateInternal(const FString& Filename);
 	TSharedPtr<IGitUnrealWorker, ESPMode::ThreadSafe> CreateWorker(const FName& OperationName);
@@ -146,6 +149,12 @@ private:
 	 * for the next frame after it. Does nothing for other operations.
 	 */
 	void NotifyIfCheckOutFailed(const FSourceControlOperationRef& InOperation, const TArray<FText>& Reasons);
+
+	/** Shows an error notification on the next frame. */
+	void NotifyLater(const FText& Message);
+
+	/** A lighting or other editor build is running. The editor refuses to restart or change maps during one. */
+	bool IsEditorBuildRunning() const;
 	/** Packages a sync released, with the names they had then. */
 	using FReleasedPackages = TArray<TPair<TWeakObjectPtr<UPackage>, FName>>;
 
@@ -203,4 +212,5 @@ private:
 	TFunction<bool(const TArray<FString>&)> ConfirmRestartOverride;
 	TFunction<void()> RestartOverride;
 	TFunction<void(const FText&)> NotifyOverride;
+	TFunction<bool()> BuildRunningOverride;
 };

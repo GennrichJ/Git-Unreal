@@ -12,6 +12,7 @@
 #include "AssetRegistry/IAssetRegistry.h"
 #include "Dialog/SMessageDialog.h"
 #include "Editor.h"
+#include "EditorBuildUtils.h"
 #include "Engine/Blueprint.h"
 #include "Engine/Level.h"
 #include "Engine/LevelStreaming.h"
@@ -445,6 +446,20 @@ void FGitUnrealProvider::NotifyIfCheckOutFailed(const FSourceControlOperationRef
 	}
 	const FText Message = Reasons.Num() == 1 ? Reasons[0]
 		: FText::Format(LOCTEXT("CheckOutFailedMore", "{0}\n({1} more in the message log)"), Reasons[0], FText::AsNumber(Reasons.Num() - 1));
+	NotifyLater(Message);
+}
+
+bool FGitUnrealProvider::IsEditorBuildRunning() const
+{
+	if (BuildRunningOverride)
+	{
+		return BuildRunningOverride();
+	}
+	return (GEditor && GEditor->IsLightingBuildCurrentlyRunning()) || FEditorBuildUtils::IsBuildCurrentlyRunning();
+}
+
+void FGitUnrealProvider::NotifyLater(const FText& Message)
+{
 	RunOnGameThreadLater([this, Message]()
 	{
 		if (NotifyOverride)
@@ -1009,6 +1024,16 @@ bool FGitUnrealProvider::BeforeIncomingUpdate(const TArray<FString>& IncomingRel
 		{
 			return; // the sync will be refused; leave everything loaded as it is
 		}
+		if ((TypePackages.Num() > 0 || bReloadWorld) && IsEditorBuildRunning())
+		{
+			const FText Reason = TypePackages.Num() > 0
+				? LOCTEXT("SyncDuringBuildRestart", "A lighting or other build is running, and this sync needs an editor restart. Wait for the build or cancel it, then sync again. Nothing was changed.")
+				: LOCTEXT("SyncDuringBuildReload", "A lighting or other build is running, and this sync needs to reload the open map. Wait for the build or cancel it, then sync again. Nothing was changed.");
+			OutError = Reason.ToString();
+			NotifyLater(Reason); // the editor only says that the sync failed
+			bConfirmed = false;
+			return;
+		}
 		if (TypePackages.Num() > 0)
 		{
 			bConfirmed = ConfirmRestart(TypePackages, OutError);
@@ -1097,6 +1122,12 @@ void FGitUnrealProvider::RestartAfterSync(const FReleasedPackages& Released)
 		FMessageLog("SourceControl").Warning(LOCTEXT("NotRestarted", "The editor wasn't restarted, because the content of some synced assets hasn't been downloaded. Run git lfs pull, then restart the editor. Until then it shows the old versions."));
 		return;
 	}
+	if (IsEditorBuildRunning())
+	{
+		// Started since the sync began. The editor would refuse to restart, without mentioning the sync.
+		NotifyLater(LOCTEXT("NotRestartedBuild", "The sync is done, but the editor couldn't restart because a lighting or other build is running. Restart it when the build is finished. Until then it shows the old versions of the synced Blueprints, and they can't be checked out."));
+		return;
+	}
 	if (RestartOverride)
 	{
 		RestartOverride();
@@ -1145,6 +1176,7 @@ void FGitUnrealProvider::AfterIncomingUpdate(const TArray<FString>& UpdatedRelat
 		TArray<FString> ExternalFiles;
 		TArray<FString> LevelFiles; // of the open map's levels, their actors included
 		bool bMissingMapContent = false;
+		bool bKeepMap = false;
 		if (bReloadWorld && Connection.IsValid())
 		{
 			for (const FString& Relative : UpdatedRelative)
@@ -1167,8 +1199,16 @@ void FGitUnrealProvider::AfterIncomingUpdate(const TArray<FString>& UpdatedRelat
 					ExternalFiles.Add(FullPath);
 				}
 			}
-			if (bMissingMapContent)
+			if (!bMissingMapContent && IsEditorBuildRunning())
 			{
+				// Started since the sync began. The editor can't close the map now.
+				bKeepMap = true;
+				StaleFiles.Append(LevelFiles);
+				NotifyLater(LOCTEXT("MapNotReloadedBuild", "The sync is done, but the open map couldn't be reloaded because a lighting or other build is running. Restart the editor when the build is finished. Until then the map shows the old version, and the synced files can't be checked out."));
+			}
+			else if (bMissingMapContent)
+			{
+				bKeepMap = true;
 				// Reloading now would drop those actors from the map, or fail to load the map at all.
 				StaleFiles.Append(LevelFiles);
 				FMessageLog("SourceControl").Warning(LOCTEXT("MapNotReloaded", "The open map still shows the version from before the sync, because the content of the map or some of its actors hasn't been downloaded. Run git lfs pull, then restart the editor."));
@@ -1200,7 +1240,7 @@ void FGitUnrealProvider::AfterIncomingUpdate(const TArray<FString>& UpdatedRelat
 			{
 				continue; // gone, or already reloaded by the editor (old packages are renamed when replaced)
 			}
-			if (bReloadWorld && (Package == WorldPackage ? bMissingMapContent : ProviderIsExternalPackage(Package->GetName()) || OpenLevels.Find(Package->GetName())))
+			if (bReloadWorld && (Package == WorldPackage ? bKeepMap : ProviderIsExternalPackage(Package->GetName()) || OpenLevels.Find(Package->GetName())))
 			{
 				continue; // comes and goes with the map
 			}

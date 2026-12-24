@@ -609,6 +609,46 @@ bool FGitUnrealProviderSyncRestartTest::RunTest(const FString& Parameters)
 	Provider.Tick();
 	TestFalse(TEXT("curve still reloaded"), IsLoadedAs(OldCurve, Mount + TEXT("Curve")));
 
+	// During a lighting build the editor can't restart, so the sync is refused without asking, and says why.
+	TArray<FString> Notified;
+	Provider.SetNotifyOverride([&](const FText& Message) { Notified.Add(Message.ToString()); });
+	bool bBuilding = true;
+	Provider.SetBuildRunningOverride([&]() { return bBuilding; });
+	bAnswer = true;
+	int32 AskedBefore = Asked.Num();
+	Error.Reset();
+	TestFalse(TEXT("refused during a build"), Provider.BeforeIncomingUpdate(Incoming, InUse, Error));
+	TestTrue(TEXT("says why"), Error.Contains(TEXT("build is running")) && Error.Contains(TEXT("Nothing was changed")));
+	TestEqual(TEXT("without asking"), Asked.Num(), AskedBefore);
+	Provider.Tick();
+	TestTrue(TEXT("and shows it"), Notified.Num() == 1 && Notified[0].Contains(TEXT("build is running")));
+	TestTrue(TEXT("a curve can still be synced"), Provider.BeforeIncomingUpdate({ TEXT("Content/Curve.uasset") }, InUse, Error));
+	Notified.Reset();
+	{
+		// Started after the question: the sync is done, so all that's left is to explain. (Its own provider,
+		// because these files now count as stale.)
+		FGitUnrealProvider Late;
+		Late.SetRepositoryPathOverride(GitUnrealUe::ToUe(Temp.Root));
+		Late.Init();
+		TestTrue(TEXT("connect for the late build"), Late.Execute(ISourceControlOperation::Create<FConnect>()) == ECommandResult::Succeeded);
+		Late.SetRestartOverrides([](const TArray<FString>&) { return true; }, [&]() { ++Restarts; });
+		Late.SetNotifyOverride([&](const FText& Message) { Notified.Add(Message.ToString()); });
+		bool bLateBuild = false;
+		Late.SetBuildRunningOverride([&]() { return bLateBuild; });
+		TestTrue(TEXT("agreed before the build"), Late.BeforeIncomingUpdate(Incoming, InUse, Error));
+		bLateBuild = true;
+		Late.AfterIncomingUpdate(Incoming);
+		Late.Tick();
+		Late.Tick();
+		TestEqual(TEXT("no restart during the build"), Restarts, 0);
+		TestTrue(TEXT("explained"), Notified.Num() == 1 && Notified[0].Contains(TEXT("couldn't restart")));
+		AddExpectedError(TEXT("Restart the editor first"), EAutomationExpectedErrorFlags::Contains, 0);
+		TestTrue(TEXT("and the Blueprint is stale"), Late.Execute(ISourceControlOperation::Create<FMarkForAdd>(), TArray<FString>{ BlueprintFile }) == ECommandResult::Failed);
+		Late.Close();
+	}
+	Notified.Reset();
+	bBuilding = false;
+
 	// Agreeing restarts instead of reloading, and until then the old version can't go over the new one.
 	bAnswer = true;
 	TestTrue(TEXT("agreed"), Provider.BeforeIncomingUpdate(Incoming, InUse, Error));
@@ -617,9 +657,6 @@ bool FGitUnrealProviderSyncRestartTest::RunTest(const FString& Parameters)
 	Provider.Tick();
 	TestEqual(TEXT("restarted once"), Restarts, 1);
 	TestTrue(TEXT("Blueprint not reloaded"), IsLoadedAs(WeakBlueprint, Mount + TEXT("BP_Sync")));
-	TArray<FString> Notified;
-	Provider.SetNotifyOverride([&](const FText& Message) { Notified.Add(Message.ToString()); });
-	AddExpectedError(TEXT("Restart the editor first"), EAutomationExpectedErrorFlags::Contains, 0);
 	for (const FSourceControlOperationRef& Operation : TArray<FSourceControlOperationRef>{ ISourceControlOperation::Create<FCheckOut>(), ISourceControlOperation::Create<FCheckIn>(), ISourceControlOperation::Create<FMarkForAdd>() })
 	{
 		TestTrue(Operation->GetName().ToString() + TEXT(" refused until the restart"), Provider.Execute(Operation, TArray<FString>{ BlueprintFile }) == ECommandResult::Failed);
@@ -770,8 +807,33 @@ bool FGitUnrealProviderSyncMapTest::RunTest(const FString& Parameters)
 	TestFalse(TEXT("map has no unsaved changes"), NewWorld->GetPackage()->IsDirty());
 	TestEqual(TEXT("no restart needed"), Questions, 0);
 
-	// An actor whose LFS content is missing would drop out of the map, so the map stays as it is.
+	// A map can't be reloaded during a lighting build.
 	const FString ChangedRelative = Changed.RightChop(Root.Len() + 1);
+	{
+		FGitUnrealProvider Building;
+		Building.SetRepositoryPathOverride(Root);
+		Building.Init();
+		TestTrue(TEXT("connect for the build"), Building.Execute(ISourceControlOperation::Create<FConnect>()) == ECommandResult::Succeeded);
+		TArray<FString> Notified;
+		Building.SetNotifyOverride([&](const FText& Message) { Notified.Add(Message.ToString()); });
+		bool bBuilding = true;
+		Building.SetBuildRunningOverride([&]() { return bBuilding; });
+		TestFalse(TEXT("refused during a build"), Building.BeforeIncomingUpdate({ ChangedRelative }, InUse, Error));
+		TestTrue(TEXT("says why"), Error.Contains(TEXT("reload the open map")));
+		Building.Tick();
+		TestEqual(TEXT("and shows it"), Notified.Num(), 1);
+		bBuilding = false;
+		TestTrue(TEXT("no build: go ahead"), Building.BeforeIncomingUpdate({ ChangedRelative }, InUse, Error) && InUse.Num() == 0);
+		bBuilding = true; // started since
+		Building.AfterIncomingUpdate({ ChangedRelative });
+		Building.Tick();
+		Building.Tick();
+		TestTrue(TEXT("map not reloaded during the build"), GEditor->GetEditorWorldContext().World() == NewWorld);
+		TestTrue(TEXT("explained"), Notified.Num() == 2 && Notified[1].Contains(TEXT("couldn't be reloaded")));
+		Building.Close();
+	}
+
+	// An actor whose LFS content is missing would drop out of the map, so the map stays as it is.
 	TestTrue(TEXT("go ahead again"), Provider.BeforeIncomingUpdate({ ChangedRelative }, InUse, Error) && InUse.Num() == 0);
 	Temp.WriteFile(GitUnrealUe::ToStd(ChangedRelative), ProviderTestPointer);
 	Provider.AfterIncomingUpdate({ ChangedRelative });
