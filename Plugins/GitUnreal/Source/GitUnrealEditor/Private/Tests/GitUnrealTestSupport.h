@@ -91,6 +91,13 @@ namespace GitUnrealTests
 		 */
 		bool Commit(const std::string& Message);
 
+		/**
+		 * Keeps git from running git-lfs here: pointer files stay as they are, and nothing else sets read-only
+		 * flags or refuses a push of missing content. Redirecting the hooks alone isn't enough, because git-lfs
+		 * installs its hooks wherever core.hooksPath points as soon as git runs its filter.
+		 */
+		void DisableLfs() const;
+
 		/** The checks Commit and PushToOrigin make before writing history. */
 		bool CheckHistoryWriteAllowed();
 

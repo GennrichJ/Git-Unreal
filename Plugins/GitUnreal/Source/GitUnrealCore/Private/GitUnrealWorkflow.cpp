@@ -927,12 +927,20 @@ FGitWorkflowResult FGitWorkflow::Sync(const std::vector<std::string>& PathsInUse
 	// editor must hear about those files, or it could save the old versions it has loaded over the new ones.
 	auto GetHead = [this]() { return Trim(Repository->RunGit({ "rev-parse", "-q", "--verify", "HEAD" }).StdOutString()); };
 	const std::string HeadBefore = GetHead();
+	auto Report = [this](const std::vector<std::string>& Replaced)
+	{
+		// First the read-only flags, which git doesn't keep: a file nobody checked out must not be left writable.
+		if (LockManager)
+		{
+			LockManager->ApplyReadOnlyFlags(Replaced);
+		}
+		if (Settings.AfterIncomingUpdate)
+		{
+			Settings.AfterIncomingUpdate(Replaced);
+		}
+	};
 	auto ReportReplacedFiles = [&]()
 	{
-		if (!Settings.AfterIncomingUpdate)
-		{
-			return;
-		}
 		FGitStatusSnapshot Status;
 		std::string StatusError;
 		std::vector<std::string> Replaced;
@@ -962,7 +970,7 @@ FGitWorkflowResult FGitWorkflow::Sync(const std::vector<std::string>& PathsInUse
 		}
 		if (!Replaced.empty())
 		{
-			Settings.AfterIncomingUpdate(Replaced);
+			Report(Replaced);
 		}
 	};
 
@@ -1044,33 +1052,14 @@ FGitWorkflowResult FGitWorkflow::Sync(const std::vector<std::string>& PathsInUse
 		Pointers = FindPointers();
 		if (!Pointers.empty())
 		{
-			if (Settings.AfterIncomingUpdate)
-			{
-				const FGitPathSet PointerSet(Pointers.begin(), Pointers.end());
-				std::vector<std::string> WithContent;
-				for (const std::string& Path : IncomingList)
-				{
-					if (!PointerSet.count(Path))
-					{
-						WithContent.push_back(Path);
-					}
-				}
-				Settings.AfterIncomingUpdate(WithContent); // never hand a pointer file to the editor to load
-			}
+			Report(IncomingList); // these too: the editor must know not to load them, or save over them
 			Out.BlockingPaths = Pointers;
 			Out.Error = "updated, but these LFS files have no content yet (run `git lfs pull`): " + WorkflowJoin(Pointers);
 			return Out;
 		}
 	}
 
-	if (LockManager)
-	{
-		LockManager->ApplyReadOnlyFlags(Existing);
-	}
-	if (Settings.AfterIncomingUpdate)
-	{
-		Settings.AfterIncomingUpdate(IncomingList);
-	}
+	Report(IncomingList);
 	Out.bSucceeded = true;
 	return Out;
 }

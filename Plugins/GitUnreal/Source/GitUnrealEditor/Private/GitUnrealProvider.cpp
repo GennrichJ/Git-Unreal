@@ -1095,24 +1095,31 @@ void FGitUnrealProvider::AfterIncomingUpdate(const TArray<FString>& UpdatedRelat
 
 		// The map finds its actors through the asset registry, which hasn't noticed files the sync added or deleted.
 		TArray<FString> ExternalFiles;
-		bool bMissingActors = false;
+		TArray<FString> MapFiles; // the map's own file, if it was updated
+		bool bMissingMapContent = false;
 		if (bReloadWorld && Connection.IsValid())
 		{
 			for (const FString& Relative : UpdatedRelative)
 			{
 				const FString File = GitUnrealUe::ToUe(Connection->Repository->ToAbsolutePath(GitUnrealUe::ToStd(Relative)));
 				FString PackageName;
-				if (FPackageName::TryConvertFilenameToLongPackageName(File, PackageName) && ProviderIsExternalPackage(PackageName))
+				if (!FPackageName::TryConvertFilenameToLongPackageName(File, PackageName))
 				{
-					ExternalFiles.Add(File);
-					bMissingActors |= Connection->Workflow->IsLfsPointerFile(GitUnrealUe::ToStd(Relative));
+					continue;
+				}
+				const bool bExternal = ProviderIsExternalPackage(PackageName);
+				if (bExternal || PackageName == WorldPackage->GetName())
+				{
+					(bExternal ? ExternalFiles : MapFiles).Add(FPaths::ConvertRelativePathToFull(File));
+					bMissingMapContent |= Connection->Workflow->IsLfsPointerFile(GitUnrealUe::ToStd(Relative));
 				}
 			}
-			if (bMissingActors)
+			if (bMissingMapContent)
 			{
-				// Reloading now would drop those actors from the map.
+				// Reloading now would drop those actors from the map, or fail to load the map at all.
 				StaleFiles.Append(ExternalFiles);
-				FMessageLog("SourceControl").Warning(LOCTEXT("MapNotReloaded", "The open map still shows the version from before the sync, because the content of some of its actors hasn't been downloaded. Run git lfs pull, then restart the editor."));
+				StaleFiles.Append(MapFiles);
+				FMessageLog("SourceControl").Warning(LOCTEXT("MapNotReloaded", "The open map still shows the version from before the sync, because the content of the map or some of its actors hasn't been downloaded. Run git lfs pull, then restart the editor."));
 			}
 			else if (ExternalFiles.Num() > 0)
 			{
@@ -1145,7 +1152,7 @@ void FGitUnrealProvider::AfterIncomingUpdate(const TArray<FString>& UpdatedRelat
 			{
 				continue; // comes and goes with the map
 			}
-			if (bMissingActors && Package == WorldPackage)
+			if (bMissingMapContent && Package == WorldPackage)
 			{
 				continue;
 			}
@@ -1153,9 +1160,11 @@ void FGitUnrealProvider::AfterIncomingUpdate(const TArray<FString>& UpdatedRelat
 			if (FPackageName::DoesPackageExist(Package->GetName(), &Filename))
 			{
 				// Without its LFS content the file is a small text file, which must not be loaded as an asset.
-				const std::string Relative = Connection.IsValid() ? Connection->Repository->ToRelativePath(GitUnrealUe::ToStd(FPaths::ConvertRelativePathToFull(Filename))) : std::string();
+				Filename = FPaths::ConvertRelativePathToFull(Filename);
+				const std::string Relative = Connection.IsValid() ? Connection->Repository->ToRelativePath(GitUnrealUe::ToStd(Filename)) : std::string();
 				if (!Relative.empty() && Connection->Workflow->IsLfsPointerFile(Relative))
 				{
+					StaleFiles.Add(Filename);
 					FMessageLog("SourceControl").Warning(FText::Format(LOCTEXT("NotReloaded", "{0} still shows the version from before the sync, because the new one hasn't been downloaded. Run git lfs pull, then restart the editor before changing this asset."), FText::FromName(Entry.Value)));
 					continue;
 				}

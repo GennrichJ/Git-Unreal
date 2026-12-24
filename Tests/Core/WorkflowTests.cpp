@@ -571,10 +571,28 @@ GITUNREAL_TEST(FWorkflowLfsTest, "GitUnreal.Commit.Workflow.Lfs")
 		Result = F.Workflow->CheckIn({ "Data.bin" }, "lfs file v2");
 		TestTrue("check in v2 (" + Result.Error + ")", Result.bSucceeded);
 
-		FGitWorkflow ThirdWorkflow(Third.Repository, nullptr, FGitWorkflowSettings());
+		// Lockable here only, and without git-lfs: its hooks would set the read-only flag for us.
+		Third.WriteFile(".git/info/attributes", "*.bin lockable\n");
+		Third.DisableLfs();
+		FGitLfsLockClientSettings LockSettings;
+		LockSettings.EndpointUrl = F.Server.EndpointUrl();
+		LockSettings.RefName = "refs/heads/main";
+		std::vector<std::string> Reported;
+		bool bReadOnlyByThen = false;
+		FGitWorkflowSettings ThirdSettings;
+		ThirdSettings.AfterIncomingUpdate = [&](const std::vector<std::string>& Paths)
+		{
+			Reported.insert(Reported.end(), Paths.begin(), Paths.end());
+			bReadOnlyByThen = IsReadOnly(JoinPath(Third.Root, "Data.bin"));
+		};
+		FGitWorkflow ThirdWorkflow(Third.Repository, std::make_shared<FGitLockManager>(Third.Repository, std::make_shared<FGitLfsLockClient>(LockSettings, nullptr)), ThirdSettings);
+		SetReadOnly(JoinPath(Third.Root, "Data.bin"), false);
 		Result = ThirdWorkflow.Sync({});
 		TestFalse("sync reports missing LFS content", Result.bSucceeded);
 		TestTrue("pointer file named", Has(Result.BlockingPaths, "Data.bin"));
+		TestTrue("the editor hears about it, once", Reported == std::vector<std::string>{ "Data.bin" });
+		TestTrue("read-only again, before the editor hears", bReadOnlyByThen);
+		SetReadOnly(JoinPath(Third.Root, "Data.bin"), false); // so the clone can be deleted
 	}
 
 	// The server moved on: the merge pushed in our place still brings our LFS content along.
@@ -973,7 +991,7 @@ GITUNREAL_TEST(FFaultSyncReportsFilesTest, "GitUnreal.Commit.Fault.SyncReportsFi
 	std::vector<std::vector<std::string>> Reports;
 	FGitWorkflowSettings Settings;
 	Settings.AfterIncomingUpdate = [&Reports](const std::vector<std::string>& Paths) { Reports.push_back(Paths); };
-	FGitWorkflow Workflow(F.Me.Repository, nullptr, Settings);
+	FGitWorkflow Workflow(F.Me.Repository, F.Locks, Settings);
 	const std::string HeadBefore = FaultLocalHead(F);
 
 	// Git refuses to start: nothing replaced, nothing reported.
@@ -1011,7 +1029,7 @@ GITUNREAL_TEST(FFaultSyncReportsFilesTest, "GitUnreal.Commit.Fault.SyncReportsFi
 	Reports.clear();
 
 	// Updated, but the LFS check failed.
-	if (!TestTrue(F.Error, F.TeammatePushes({ { "Shared.txt", "shared v3" } })))
+	if (!TestTrue(F.Error, F.TeammatePushes({ { "Shared.txt", "shared v3" }, { "Content/A.uasset", "a v2" } })))
 	{
 		return false;
 	}
@@ -1020,7 +1038,8 @@ GITUNREAL_TEST(FFaultSyncReportsFilesTest, "GitUnreal.Commit.Fault.SyncReportsFi
 		Result = Workflow.Sync({});
 	}
 	TestTrue("sync with a failed LFS check fails (" + Result.Error + ")", !Result.bSucceeded && Read(F.Me, "Shared.txt") == "shared v3");
-	TestTrue("the file reported once", Reports.size() == 1 && Has(Reports[0], "Shared.txt"));
+	TestTrue("the files reported once", Reports.size() == 1 && Has(Reports[0], "Shared.txt") && Has(Reports[0], "Content/A.uasset"));
+	TestTrue("the lockable file is read-only again", Read(F.Me, "Content/A.uasset") == "a v2" && FaultIsReadOnly(F, "Content/A.uasset"));
 	return true;
 }
 

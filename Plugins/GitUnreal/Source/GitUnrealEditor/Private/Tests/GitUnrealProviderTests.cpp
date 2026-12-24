@@ -119,6 +119,9 @@ namespace GitUnrealProviderTestsPrivate
 		bool bPrevious = false;
 	};
 
+	/** An LFS file whose content wasn't downloaded. */
+	const std::string ProviderTestPointer = "version https://git-lfs.github.com/spec/v1\noid sha256:" + std::string(64, 'a') + "\nsize 12345\n";
+
 	bool ProviderTestSave(UPackage* Package, UObject* Asset, const FString& Filename)
 	{
 		FSavePackageArgs Args;
@@ -629,6 +632,21 @@ bool FGitUnrealProviderSyncRestartTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("and says why"), Notified.Num() == 1 && Notified[0].Contains(TEXT("no Git LFS lock server")));
 
 	Provider.Close();
+
+	// An asset whose LFS content is missing keeps its old version, which can't go over the new one either. (A new
+	// provider: the restart above already covers the curve in the old one.)
+	FGitUnrealProvider Second;
+	Second.SetRepositoryPathOverride(GitUnrealUe::ToUe(Temp.Root));
+	Second.Init();
+	TestTrue(TEXT("connect again"), Second.Execute(ISourceControlOperation::Create<FConnect>()) == ECommandResult::Succeeded);
+	OldCurve = FindCurve();
+	TestTrue(TEXT("curve without content"), Second.BeforeIncomingUpdate({ TEXT("Content/Curve.uasset") }, InUse, Error));
+	Temp.WriteFile("Content/Curve.uasset", ProviderTestPointer);
+	Second.AfterIncomingUpdate({ TEXT("Content/Curve.uasset") });
+	Second.Tick();
+	TestTrue(TEXT("not reloaded without its content"), IsLoadedAs(OldCurve, Mount + TEXT("Curve")));
+	TestTrue(TEXT("and refused until the restart"), Second.Execute(ISourceControlOperation::Create<FMarkForAdd>(), TArray<FString>{ Content / TEXT("Curve.uasset") }) == ECommandResult::Failed);
+	Second.Close();
 	ProviderTestRelease({ Mount + TEXT("Curve"), Mount + TEXT("BP_Sync") });
 	return true;
 }
@@ -750,13 +768,32 @@ bool FGitUnrealProviderSyncMapTest::RunTest(const FString& Parameters)
 	// An actor whose LFS content is missing would drop out of the map, so the map stays as it is.
 	const FString ChangedRelative = Changed.RightChop(Root.Len() + 1);
 	TestTrue(TEXT("go ahead again"), Provider.BeforeIncomingUpdate({ ChangedRelative }, InUse, Error) && InUse.Num() == 0);
-	Temp.WriteFile(GitUnrealUe::ToStd(ChangedRelative), "version https://git-lfs.github.com/spec/v1\noid sha256:" + std::string(64, 'a') + "\nsize 12345\n");
+	Temp.WriteFile(GitUnrealUe::ToStd(ChangedRelative), ProviderTestPointer);
 	Provider.AfterIncomingUpdate({ ChangedRelative });
 	Provider.Tick();
 	TestTrue(TEXT("map not reloaded without its content"), GEditor->GetEditorWorldContext().World() == NewWorld && FindActor(TEXT("Changed")) == ChangedActor);
 	AddExpectedError(TEXT("Restart the editor first"), EAutomationExpectedErrorFlags::Contains, 0);
 	TestTrue(TEXT("and the actor can't be checked out"), Provider.Execute(ISourceControlOperation::Create<FCheckOut>(), TArray<FString>{ Changed }) == ECommandResult::Failed);
 	Provider.Close();
+
+	// The same if it is the map file whose content is missing: its actors were replaced but stay loaded too.
+	Files.Copy(*Changed, *(Aside + TEXT("Changed2")));
+	FGitUnrealProvider Second;
+	Second.SetRepositoryPathOverride(Root);
+	Second.Init();
+	TestTrue(TEXT("connect again"), Second.Execute(ISourceControlOperation::Create<FConnect>()) == ECommandResult::Succeeded);
+	const FString MapFile = Content + TEXT("Map.umap");
+	const TArray<FString> MapAndActor = { TEXT("Content/Map.umap"), ChangedRelative };
+	TestTrue(TEXT("go ahead with the map"), Second.BeforeIncomingUpdate(MapAndActor, InUse, Error) && InUse.Num() == 0);
+	Temp.WriteFile("Content/Map.umap", ProviderTestPointer);
+	Second.AfterIncomingUpdate(MapAndActor);
+	Second.Tick();
+	TestTrue(TEXT("map not reloaded without its own content"), GEditor->GetEditorWorldContext().World() == NewWorld && FindActor(TEXT("Changed")) == ChangedActor);
+	for (const FString& File : { MapFile, Changed })
+	{
+		TestTrue(TEXT("refused until the restart: ") + File, Second.Execute(ISourceControlOperation::Create<FMarkForAdd>(), TArray<FString>{ File }) == ECommandResult::Failed);
+	}
+	Second.Close();
 	return true;
 }
 
@@ -1132,6 +1169,81 @@ bool FGitUnrealProviderLoadedBlueprintCommitTest::RunTest(const FString& Paramet
 	TestTrue(TEXT("restarted instead of reloading"), Restarts == 1 && Reloads == 0);
 	AddExpectedError(TEXT("Restart the editor first"), EAutomationExpectedErrorFlags::Contains, 0);
 	TestTrue(TEXT("no checkout until the restart"), ProviderTestRun(Provider, ISourceControlOperation::Create<FCheckOut>(), TArray<FString>{ BlueprintFile }) == ECommandResult::Failed);
+	Provider.Close();
+	return true;
+}
+
+// A real sync that brings an actor of the open map without its LFS content.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FGitUnrealProviderMissingContentCommitTest, "GitUnreal.Commit.Provider.MissingContent",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FGitUnrealProviderMissingContentCommitTest::RunTest(const FString& Parameters)
+{
+	using namespace GitUnrealProviderTestsPrivate;
+	if (!GitUnrealTests::AreCommitTestsAllowed())
+	{
+		AddWarning(TEXT("Skipped: this test creates commits. Run Tools/RunCommitTests.ps1 to run it."));
+		return true;
+	}
+	GitUnrealTests::FTempBareRepo Origin;
+	GitUnrealTests::FTempRepo Me;
+	GitUnrealTests::FMockLfsServer Server;
+	if (!TestTrue(TEXT("setup"), Origin.IsValid() && Me.IsValid() && Server.Start()))
+	{
+		return false;
+	}
+	const FString Root = GitUnrealUe::ToUe(Me.Root);
+	const FString Content = Root / TEXT("Content/");
+	const FString Mount = TEXT("/GitUnrealMissingTest/");
+	FPackageName::RegisterMountPoint(Mount, Content);
+	ON_SCOPE_EXIT { FPackageName::UnRegisterMountPoint(Mount, Content); };
+	const FProviderTestNoValidation NoValidation;
+
+	UWorld* World = UEditorLoadingAndSavingUtils::NewBlankMap(false);
+	ON_SCOPE_EXIT { UEditorLoadingAndSavingUtils::NewBlankMap(false); };
+	World->PersistentLevel->ConvertAllActorsToPackaging(true);
+	const TWeakObjectPtr<AActor> Actor = World->SpawnActor<ATargetPoint>();
+	if (!TestTrue(TEXT("save map"), UEditorLoadingAndSavingUtils::SaveMap(World, Mount + TEXT("Map"))))
+	{
+		return false;
+	}
+	const FString ActorFile = FPaths::ConvertRelativePathToFull(FPackageName::LongPackageNameToFilename(Actor->GetPackage()->GetName(), TEXT(".uasset")));
+	const std::string ActorRelative = GitUnrealUe::ToStd(ActorFile.RightChop(Root.Len() + 1));
+
+	Me.WriteFile(".gitattributes", "*.uasset lockable -text\n*.umap lockable -text\n");
+	const bool bPushed = Me.Commit("initial") && Me.AddOrigin(Origin) && Me.PushToOrigin();
+	if (!TestTrue(FString::Printf(TEXT("initial push (%s)"), *GitUnrealUe::ToUe(Me.Error)), bPushed))
+	{
+		return false;
+	}
+	Me.Git({ "config", "lfs.url", Server.EndpointUrl() });
+	Me.Git({ "config", "lfs.fetchexclude", "*" }); // git-lfs leaves the pointer instead of downloading
+	GitUnrealTests::FTempRepo Teammate(Origin);
+	if (!TestTrue(FString::Printf(TEXT("teammate (%s)"), *GitUnrealUe::ToUe(Teammate.Error)), Teammate.IsValid()))
+	{
+		return false;
+	}
+	FPlatformFileManager::Get().GetPlatformFile().SetReadOnly(*(GitUnrealUe::ToUe(Teammate.Root) / GitUnrealUe::ToUe(ActorRelative)), false);
+	Teammate.DisableLfs(); // its pre-push hook refuses missing content
+	Teammate.WriteFile(".gitattributes", "*.uasset lockable -text\n*.umap lockable -text\n" + ActorRelative + " filter=lfs\n");
+	Teammate.WriteFile(ActorRelative, ProviderTestPointer);
+	const bool bTeammatePushed = Teammate.Commit("newer actor") && Teammate.PushToOrigin();
+	if (!TestTrue(FString::Printf(TEXT("teammate pushes the actor (%s)"), *GitUnrealUe::ToUe(Teammate.Error)), bTeammatePushed))
+	{
+		return false;
+	}
+
+	FGitUnrealProvider Provider;
+	Provider.SetRepositoryPathOverride(Root);
+	Provider.Init();
+	TestTrue(TEXT("connect"), ProviderTestRun(Provider, ISourceControlOperation::Create<FConnect>()) == ECommandResult::Succeeded);
+	AddExpectedError(TEXT("have no content yet"), EAutomationExpectedErrorFlags::Contains, 0);
+	AddExpectedError(TEXT("Restart the editor first"), EAutomationExpectedErrorFlags::Contains, 0);
+	TestTrue(TEXT("sync reports the missing content"), ProviderTestRun(Provider, ISourceControlOperation::Create<FSync>()) == ECommandResult::Failed);
+	Provider.Tick();
+	TestTrue(TEXT("the actor file is a pointer"), Me.ReadFile(ActorRelative) == ProviderTestPointer);
+	TestTrue(TEXT("map not reloaded, actor still in it"), GEditor->GetEditorWorldContext().World() == World && Actor.IsValid());
+	TestTrue(TEXT("read-only again"), IFileManager::Get().IsReadOnly(*ActorFile));
+	TestTrue(TEXT("no checkout until the restart"), ProviderTestRun(Provider, ISourceControlOperation::Create<FCheckOut>(), TArray<FString>{ ActorFile }) == ECommandResult::Failed);
 	Provider.Close();
 	return true;
 }

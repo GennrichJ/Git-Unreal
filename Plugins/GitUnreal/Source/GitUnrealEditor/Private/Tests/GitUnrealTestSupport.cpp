@@ -208,6 +208,16 @@ namespace GitUnrealTests
 		return Repository && Repository->RunGit(Arguments, true).Succeeded();
 	}
 
+	void FTempRepo::DisableLfs() const
+	{
+		for (const char* Key : { "filter.lfs.process", "filter.lfs.clean", "filter.lfs.smudge" })
+		{
+			Git({ "config", Key, "" });
+		}
+		Git({ "config", "filter.lfs.required", "false" });
+		Git({ "config", "core.hooksPath", "no-hooks" }); // hooks git-lfs installed earlier
+	}
+
 	bool FTempRepo::CheckHistoryWriteAllowed()
 	{
 		if (!AreCommitTestsAllowed())

@@ -21,7 +21,7 @@ using FGitBeforeIncomingUpdate = std::function<bool(const std::vector<std::strin
 
 /**
  * Called after a sync wrote incoming files (for example to reload assets), also if the sync then failed. After a
- * failure some of them may lack their LFS content (see IsLfsPointerFile). Worker thread.
+ * failure some of them may lack their LFS content: check with IsLfsPointerFile before loading one. Worker thread.
  */
 using FGitAfterIncomingUpdate = std::function<void(const std::vector<std::string>& UpdatedPaths)>;
 
