@@ -1,7 +1,7 @@
 {
 	"FileVersion": 3,
 	"Version": 1,
-	"VersionName": "1.0.0",
+	"VersionName": "1.1.0",
 	"FriendlyName": "Git-Unreal",
 	"Description": "Git and Git LFS revision control with fast, concurrent LFS file locking.",
 	"Category": "Source Control",
