@@ -1049,6 +1049,39 @@ bool FGitUnrealProviderSyncLevelsTest::RunTest(const FString& Parameters)
 	Provider.AfterIncomingUpdate(Third);
 	Provider.Tick();
 	TestTrue(TEXT("map not reloaded without its content"), GEditor->GetEditorWorldContext().World() == ThirdWorld && FindActor(TEXT("InstChanged")));
+
+	// Inside "Edit Level Instance" the instance's level is loaded under its own name, into the editor world. A sync
+	// that brings one of its files reloads the open map, so an unsaved edit made in the session has to refuse it.
+	Files.Copy(*Inst.Changed, *(Aside + TEXT("InstChanged2"))); // with its content again, so the level can load
+	ALevelInstance* Editing = LoadInstances();
+	ULevelInstanceSubsystem* Subsystem = ThirdWorld->GetSubsystem<ULevelInstanceSubsystem>();
+	if (TestTrue(TEXT("the level instance can be edited"), Subsystem->CanEditLevelInstance(Editing)))
+	{
+		Subsystem->EditLevelInstance(Editing);
+	}
+	TestTrue(TEXT("editing it"), Subsystem->GetEditingLevelInstance() == Editing);
+	AActor* Edited = FindActor(TEXT("InstChanged"));
+	if (!TestNotNull(TEXT("its actor is in the editor world while editing"), Edited))
+	{
+		Subsystem->CommitLevelInstance(Editing, /*bDiscardEdits=*/ true);
+		return false;
+	}
+	Edited->Modify(); // as the editor does before a change: this is what marks the file unsaved
+	Edited->SetActorLocation(FVector(0.0, 0.0, 200.0));
+	Edited->PostEditMove(true);
+	TestTrue(TEXT("the edit leaves its file with unsaved changes"), Edited->GetPackage()->IsDirty());
+
+	InUse.Reset();
+	Error.Reset();
+	TestFalse(TEXT("a sync of another actor of the instance is refused"), Provider.BeforeIncomingUpdate(Relative({ Inst.Added }), InUse, Error));
+	TestTrue(TEXT("and says the map has unsaved changes"), Error.Contains(TEXT("open map has unsaved changes")) && InUse.Num() == 0);
+	TestFalse(TEXT("one of the instance's own map file too"), Provider.BeforeIncomingUpdate({ TEXT("Content/Inst.umap") }, InUse, Error));
+	TestTrue(TEXT("for the same reason"), Error.Contains(TEXT("open map has unsaved changes")) && InUse.Num() == 0);
+	TestTrue(TEXT("a file of none of the open levels still syncs"), Provider.BeforeIncomingUpdate({ TEXT("Content/Keep.txt") }, InUse, Error) && InUse.Num() == 0);
+
+	// Leave the session without saving, as Discard does.
+	Subsystem->CommitLevelInstance(Editing, /*bDiscardEdits=*/ true);
+	TestNull(TEXT("no longer editing"), Subsystem->GetEditingLevelInstance());
 	Provider.Close();
 	return true;
 }
