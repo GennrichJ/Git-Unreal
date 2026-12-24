@@ -1034,6 +1034,7 @@ bool FGitUnrealProvider::BeforeIncomingUpdate(const TArray<FString>& IncomingRel
 		UWorld* World = GEditor ? GEditor->GetEditorWorldContext().World() : nullptr;
 		const FProviderOpenLevels OpenLevels(World);
 		bool bReloadWorld = false;
+		bool bMapUnsaved = false;
 		TSet<FString> UpdatedMaps;
 
 		// Loaded packages keep their file open for lazy loading, and Windows won't let git replace an open
@@ -1054,7 +1055,7 @@ bool FGitUnrealProvider::BeforeIncomingUpdate(const TArray<FString>& IncomingRel
 				UpdatedMaps.Add(*Map);
 				if (OpenLevels.bUnsaved)
 				{
-					InUseAbsolute.Add(File); // reloading the map would lose its unsaved changes
+					bMapUnsaved = true; // reloading the map would lose its unsaved changes
 					continue;
 				}
 			}
@@ -1081,6 +1082,15 @@ bool FGitUnrealProvider::BeforeIncomingUpdate(const TArray<FString>& IncomingRel
 		if (InUseAbsolute.Num() > 0)
 		{
 			return; // the sync will be refused; leave everything loaded as it is
+		}
+		if (bMapUnsaved)
+		{
+			// The incoming files have no local changes of their own. Naming them wouldn't say what to save, so say it.
+			const FText Reason = LOCTEXT("SyncMapUnsaved", "The open map has unsaved changes, and this sync needs to reload it. Save or discard them, then sync again. Nothing was changed.");
+			OutError = Reason.ToString();
+			NotifyLater(Reason); // the editor only says that the sync failed
+			bConfirmed = false;
+			return;
 		}
 		if ((TypePackages.Num() > 0 || bReloadWorld) && IsEditorBuildRunning())
 		{

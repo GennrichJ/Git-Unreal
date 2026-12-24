@@ -784,10 +784,11 @@ bool FGitUnrealProviderSyncMapTest::RunTest(const FString& Parameters)
 	TArray<FString> InUse;
 	FString Error;
 
-	// Unsaved changes in the map would be lost.
+	// Unsaved changes in the map would be lost. The incoming files have none of their own, so the refusal says what has.
 	World->GetPackage()->SetDirtyFlag(true);
-	Provider.BeforeIncomingUpdate(Incoming, InUse, Error);
-	TestEqual(TEXT("unsaved map refuses"), InUse.Num(), Incoming.Num());
+	TestFalse(TEXT("unsaved map refuses"), Provider.BeforeIncomingUpdate(Incoming, InUse, Error));
+	TestTrue(TEXT("and says the map has unsaved changes"), Error.Contains(TEXT("open map has unsaved changes")) && Error.Contains(TEXT("Nothing was changed")));
+	TestEqual(TEXT("without naming files as in use"), InUse.Num(), 0);
 	World->GetPackage()->SetDirtyFlag(false);
 	InUse.Reset();
 
@@ -984,15 +985,19 @@ bool FGitUnrealProviderSyncLevelsTest::RunTest(const FString& Parameters)
 	TArray<FString> InUse;
 	FString Error;
 
-	// Unsaved changes in the sublevel would be lost, whichever level the sync touches.
+	// Unsaved changes in the sublevel would be lost, whichever level the sync touches. The refusal says what has them,
+	// because the incoming files have no local changes of their own, and it is shown as well as logged.
+	TArray<FString> Notified;
+	Provider.SetNotifyOverride([&](const FText& Message) { Notified.Add(Message.ToString()); });
 	UPackage* SubPackage = FindActor(TEXT("SubChanged"))->GetPackage();
 	SubPackage->SetDirtyFlag(true);
-	Provider.BeforeIncomingUpdate(Relative({ Inst.Changed }), InUse, Error);
-	TestEqual(TEXT("unsaved sublevel refuses a level instance's actor"), InUse.Num(), 1);
-	InUse.Reset();
-	Provider.BeforeIncomingUpdate({ TEXT("Content/Main.umap") }, InUse, Error);
-	TestEqual(TEXT("and the open map's own file"), InUse.Num(), 1);
-	InUse.Reset();
+	TestFalse(TEXT("unsaved sublevel refuses a level instance's actor"), Provider.BeforeIncomingUpdate(Relative({ Inst.Changed }), InUse, Error));
+	TestTrue(TEXT("and says why"), Error.Contains(TEXT("open map has unsaved changes")) && Error.Contains(TEXT("Nothing was changed")) && InUse.Num() == 0);
+	Provider.Tick();
+	TestTrue(TEXT("and shows it"), Notified.Num() == 1 && Notified[0].Contains(TEXT("open map has unsaved changes")));
+	TestFalse(TEXT("and the open map's own file"), Provider.BeforeIncomingUpdate({ TEXT("Content/Main.umap") }, InUse, Error));
+	TestTrue(TEXT("says why again"), Error.Contains(TEXT("open map has unsaved changes")) && InUse.Num() == 0);
+	Notified.Reset();
 	SubPackage->SetDirtyFlag(false);
 
 	// Moving the level instance moves the actors in it. Once that is saved, nothing is unsaved.
