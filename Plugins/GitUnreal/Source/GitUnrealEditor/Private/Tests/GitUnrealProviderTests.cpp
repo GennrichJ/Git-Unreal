@@ -15,11 +15,16 @@
 #include "GitUnrealTestSupport.h"
 #include "Async/Async.h"
 #include "Containers/Ticker.h"
+#include "Curves/CurveFloat.h"
+#include "Engine/Blueprint.h"
+#include "Engine/BlueprintGeneratedClass.h"
+#include "GameFramework/Actor.h"
 #include "HAL/FileManager.h"
 #include "HAL/PlatformFileManager.h"
 #include "ISourceControlRevision.h"
 #include "ISourceControlModule.h"
 #include "ISourceControlState.h"
+#include "Kismet2/KismetEditorUtilities.h"
 #include "Misc/AutomationTest.h"
 #include "Misc/DelayedAutoRegister.h"
 #include "Misc/FileHelper.h"
@@ -27,6 +32,7 @@
 #include "SourceControlOperations.h"
 #include "SourceControlPreferences.h"
 #include "UObject/Package.h"
+#include "UObject/SavePackage.h"
 
 #include <algorithm>
 
@@ -445,6 +451,122 @@ bool FGitUnrealProviderRevertUnchangedTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+// What happens to loaded assets around a sync, without git doing one: the hooks are called as FGitWorkflow calls them.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FGitUnrealProviderSyncRestartTest, "GitUnreal.Provider.SyncRestart",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FGitUnrealProviderSyncRestartTest::RunTest(const FString& Parameters)
+{
+	using namespace GitUnrealProviderTestsPrivate;
+	GitUnrealTests::FTempRepo Temp;
+	if (!TestTrue(TEXT("temp repo"), Temp.IsValid()))
+	{
+		return false;
+	}
+	Temp.WriteFile("Content/Keep.txt", "keep");
+	const FString Content = GitUnrealUe::ToUe(Temp.Root) / TEXT("Content/");
+	const FString Mount = TEXT("/GitUnrealSyncTest/");
+	FPackageName::RegisterMountPoint(Mount, Content);
+	ON_SCOPE_EXIT { FPackageName::UnRegisterMountPoint(Mount, Content); };
+
+	// Two saved, loaded assets: one that can be reloaded, and a Blueprint.
+	auto Save = [this, &Content](UObject* Asset)
+	{
+		// Saving queues asset validation, which would run after the test, on assets that are gone. In memory only.
+		UClass* SettingsClass = FindObject<UClass>(nullptr, TEXT("/Script/DataValidation.DataValidationSettings"));
+		UObject* ValidationSettings = SettingsClass ? SettingsClass->GetDefaultObject() : nullptr;
+		const FBoolProperty* ValidateOnSave = SettingsClass ? FindFProperty<FBoolProperty>(SettingsClass, TEXT("bValidateOnSave")) : nullptr;
+		const bool bValidated = ValidateOnSave && ValidateOnSave->GetPropertyValue_InContainer(ValidationSettings);
+		if (ValidateOnSave)
+		{
+			ValidateOnSave->SetPropertyValue_InContainer(ValidationSettings, false);
+		}
+		ON_SCOPE_EXIT
+		{
+			if (ValidateOnSave)
+			{
+				ValidateOnSave->SetPropertyValue_InContainer(ValidationSettings, bValidated);
+			}
+		};
+		FSavePackageArgs Args;
+		Args.TopLevelFlags = RF_Public | RF_Standalone;
+		TestTrue(TEXT("save ") + Asset->GetName(), UPackage::SavePackage(Asset->GetPackage(), Asset, *(Content / Asset->GetName() + TEXT(".uasset")), Args));
+	};
+	UPackage* CurvePackage = CreatePackage(*(Mount + TEXT("Curve")));
+	Save(NewObject<UCurveFloat>(CurvePackage, TEXT("Curve"), RF_Public | RF_Standalone));
+	UPackage* BlueprintPackage = CreatePackage(*(Mount + TEXT("BP_Sync")));
+	UBlueprint* Blueprint = FKismetEditorUtilities::CreateBlueprint(AActor::StaticClass(), BlueprintPackage, TEXT("BP_Sync"), BPTYPE_Normal, UBlueprint::StaticClass(), UBlueprintGeneratedClass::StaticClass());
+	Save(Blueprint);
+	const TWeakObjectPtr<UPackage> WeakCurve = CurvePackage;
+	const TWeakObjectPtr<UPackage> WeakBlueprint = BlueprintPackage;
+
+	FGitUnrealProvider Provider;
+	Provider.SetRepositoryPathOverride(GitUnrealUe::ToUe(Temp.Root));
+	Provider.Init();
+	TestTrue(TEXT("connect"), Provider.Execute(ISourceControlOperation::Create<FConnect>()) == ECommandResult::Succeeded);
+	TArray<FString> Asked;
+	bool bAnswer = false;
+	int32 Restarts = 0;
+	Provider.SetRestartOverrides([&](const TArray<FString>& Packages) { Asked = Packages; return bAnswer; }, [&]() { ++Restarts; });
+	auto IsLoadedAs = [](const TWeakObjectPtr<UPackage>& Package, const FString& Name) { return Package.IsValid() && Package->GetName() == Name; };
+
+	// Sync Content must leave reloading to us.
+	const TSharedRef<FSyncPreview> Preview = ISourceControlOperation::Create<FSyncPreview>();
+	TestTrue(TEXT("sync preview supported"), Provider.CanExecuteOperation(Preview) && Provider.Execute(Preview, TArray<FString>{ Content }) == ECommandResult::Succeeded);
+	TestEqual(TEXT("and names nothing to reload"), Preview->GetAffectedFiles().Num(), 0);
+
+	// An unsaved asset blocks the sync, and nothing is asked.
+	TArray<FString> InUse;
+	FString Error;
+	const TArray<FString> Incoming = { TEXT("Content/Curve.uasset"), TEXT("Content/BP_Sync.uasset"), TEXT("Content/Keep.txt") };
+	CurvePackage->SetDirtyFlag(true);
+	Provider.BeforeIncomingUpdate(Incoming, InUse, Error);
+	TestTrue(TEXT("unsaved asset in use"), InUse.Num() == 1 && InUse[0] == TEXT("Content/Curve.uasset"));
+	TestEqual(TEXT("nothing asked"), Asked.Num(), 0);
+	CurvePackage->SetDirtyFlag(false);
+	InUse.Reset();
+
+	// Without a Blueprint: no question, and the asset is reloaded.
+	TestTrue(TEXT("curve only: go ahead"), Provider.BeforeIncomingUpdate({ TEXT("Content/Curve.uasset") }, InUse, Error) && InUse.Num() == 0);
+	Provider.AfterIncomingUpdate({ TEXT("Content/Curve.uasset") });
+	Provider.Tick();
+	TestEqual(TEXT("nothing asked for a curve"), Asked.Num(), 0);
+	TestFalse(TEXT("old curve replaced"), IsLoadedAs(WeakCurve, Mount + TEXT("Curve")));
+	TestNotNull(TEXT("new curve loaded"), FindObject<UCurveFloat>(nullptr, *(Mount + TEXT("Curve.Curve"))));
+
+	// With one: declining stops the sync.
+	TestFalse(TEXT("declined"), Provider.BeforeIncomingUpdate(Incoming, InUse, Error));
+	TestTrue(TEXT("asked about the Blueprint only"), Asked.Num() == 1 && Asked[0] == Mount + TEXT("BP_Sync"));
+	TestTrue(TEXT("says nothing changed"), Error.Contains(TEXT("nothing was changed")));
+	const FString BlueprintFile = Content / TEXT("BP_Sync.uasset");
+	TestTrue(TEXT("not stale after declining"), Provider.Execute(ISourceControlOperation::Create<FMarkForAdd>(), TArray<FString>{ BlueprintFile }) == ECommandResult::Succeeded);
+
+	// Agreeing restarts instead of reloading, and until then the old version can't go over the new one.
+	bAnswer = true;
+	TestTrue(TEXT("agreed"), Provider.BeforeIncomingUpdate(Incoming, InUse, Error));
+	Provider.AfterIncomingUpdate(Incoming);
+	TestEqual(TEXT("not restarted within the sync"), Restarts, 0);
+	Provider.Tick();
+	TestEqual(TEXT("restarted once"), Restarts, 1);
+	TestTrue(TEXT("Blueprint not reloaded"), IsLoadedAs(WeakBlueprint, Mount + TEXT("BP_Sync")));
+	AddExpectedError(TEXT("Restart the editor first"), EAutomationExpectedErrorFlags::Contains, 0);
+	for (const FSourceControlOperationRef& Operation : TArray<FSourceControlOperationRef>{ ISourceControlOperation::Create<FCheckOut>(), ISourceControlOperation::Create<FCheckIn>(), ISourceControlOperation::Create<FMarkForAdd>() })
+	{
+		TestTrue(Operation->GetName().ToString() + TEXT(" refused until the restart"), Provider.Execute(Operation, TArray<FString>{ BlueprintFile }) == ECommandResult::Failed);
+	}
+	TestTrue(TEXT("other files still work"), Provider.Execute(ISourceControlOperation::Create<FMarkForAdd>(), TArray<FString>{ Content / TEXT("Keep.txt") }) == ECommandResult::Succeeded);
+
+	Provider.Close();
+	for (const TCHAR* Name : { TEXT("Curve"), TEXT("BP_Sync") })
+	{
+		if (UPackage* Package = FindPackage(nullptr, *(Mount + Name)))
+		{
+			ResetLoaders(Package);
+			ForEachObjectWithPackage(Package, [](UObject* Object) { Object->ClearFlags(RF_Standalone); return true; });
+		}
+	}
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FGitUnrealProviderSettingsTest, "GitUnreal.Provider.Settings",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 bool FGitUnrealProviderSettingsTest::RunTest(const FString& Parameters)
@@ -631,6 +753,29 @@ bool FGitUnrealProviderCommitTest::RunTest(const FString& Parameters)
 	State = ProviderTestState(Provider, C, false);
 	TestTrue(TEXT("C released"), State.IsValid() && !State->IsCheckedOut());
 
+	// A check-in while the server moved on: pushed, without touching our files, and the newer version shows up.
+	TestTrue(TEXT("check out C once more"), ProviderTestRun(Provider, ISourceControlOperation::Create<FCheckOut>(), TArray<FString>{ C }) == ECommandResult::Succeeded);
+	TestTrue(TEXT("edit C once more"), FFileHelper::SaveStringToFile(TEXT("c, merged on the server"), *C));
+	TestTrue("teammate pull again", Teammate.Repository->RunGit({ "pull", "-q", "--no-rebase" }, true).Succeeded());
+	PlatformFile.SetReadOnly(*(GitUnrealUe::ToUe(Teammate.Root) / TEXT("Content/A.uasset")), false);
+	Teammate.WriteFile("Content/A.uasset", "a v3, teammate");
+	if (!TestTrue(TEXT("teammate pushes A"), Teammate.Commit("teammate A") && Teammate.PushToOrigin()))
+	{
+		return false;
+	}
+	{
+		const TSharedRef<FCheckIn> Behind = ISourceControlOperation::Create<FCheckIn>();
+		Behind->SetDescription(FText::FromString(TEXT("C while behind")));
+		TestTrue(TEXT("check in while behind"), ProviderTestRun(Provider, Behind, TArray<FString>{ C }) == ECommandResult::Succeeded);
+	}
+	TestEqual(TEXT("A on disk untouched"), ProviderTestRead(A), FString(TEXT("a v2")));
+	State = ProviderTestState(Provider, A, false);
+	TestTrue(TEXT("A shown as out of date"), State.IsValid() && !State->IsCurrent());
+	State = ProviderTestState(Provider, C, false);
+	TestTrue(TEXT("C released and current"), State.IsValid() && !State->IsCheckedOut() && State->IsCurrent());
+	TestTrue(TEXT("sync afterwards"), ProviderTestRun(Provider, ISourceControlOperation::Create<FSync>()) == ECommandResult::Succeeded);
+	TestEqual(TEXT("A updated by the sync"), ProviderTestRead(A), FString(TEXT("a v3, teammate")));
+
 	// Delete and revert a plain file.
 	TestTrue(TEXT("delete Shared.txt"), ProviderTestRun(Provider, ISourceControlOperation::Create<FDelete>(), TArray<FString>{ Shared }) == ECommandResult::Succeeded);
 	State = ProviderTestState(Provider, Shared, false);
@@ -645,13 +790,14 @@ bool FGitUnrealProviderCommitTest::RunTest(const FString& Parameters)
 		ProviderTestRun(Provider, Update, TArray<FString>{ A });
 	}
 	State = ProviderTestState(Provider, A, false);
-	TestTrue(TEXT("history of A has 2 commits"), State.IsValid() && State->GetHistorySize() == 2);
-	if (State.IsValid() && State->GetHistorySize() == 2)
+	TestTrue(TEXT("history of A has 3 commits"), State.IsValid() && State->GetHistorySize() == 3);
+	if (State.IsValid() && State->GetHistorySize() == 3)
 	{
 		const TSharedPtr<ISourceControlRevision, ESPMode::ThreadSafe> Latest = State->GetHistoryItem(0);
-		TestEqual(TEXT("latest description"), Latest->GetDescription(), FString(TEXT("A v2 from the provider")));
+		TestEqual(TEXT("latest description"), Latest->GetDescription(), FString(TEXT("teammate A")));
+		TestEqual(TEXT("our description"), State->GetHistoryItem(1)->GetDescription(), FString(TEXT("A v2 from the provider")));
 		FString TempFile;
-		TestTrue(TEXT("get old revision"), State->GetHistoryItem(1)->Get(TempFile));
+		TestTrue(TEXT("get old revision"), State->GetHistoryItem(2)->Get(TempFile));
 		TestEqual(TEXT("old revision content"), ProviderTestRead(TempFile), FString(TEXT("a v1")));
 		IFileManager::Get().Delete(*TempFile);
 	}

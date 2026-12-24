@@ -94,6 +94,21 @@ public:
 	/** Worker thread: runs Work on the game thread at the next Tick outside a synchronous operation. */
 	void RunOnGameThreadLater(TFunction<void()> Work);
 
+	/**
+	 * Sync hooks (worker thread, or the game thread in tests). Loaded assets among the incoming files are released
+	 * before the sync and reloaded after it. Reloading a Blueprint can crash the editor, so when one is among them
+	 * the user is asked first, and the editor restarts after the sync instead of reloading anything.
+	 */
+	bool BeforeIncomingUpdate(const TArray<FString>& IncomingRelative, TArray<FString>& OutInUse, FString& OutError);
+	void AfterIncomingUpdate(const TArray<FString>& UpdatedRelative);
+
+	/** For tests: replaces the question (true = sync and restart) and the restart. */
+	void SetRestartOverrides(TFunction<bool(const TArray<FString>&)> InConfirm, TFunction<void()> InRestart)
+	{
+		ConfirmRestartOverride = MoveTemp(InConfirm);
+		RestartOverride = MoveTemp(InRestart);
+	}
+
 private:
 	TSharedRef<FGitUnrealState, ESPMode::ThreadSafe> GetStateInternal(const FString& Filename);
 	TSharedPtr<IGitUnrealWorker, ESPMode::ThreadSafe> CreateWorker(const FName& OperationName);
@@ -123,9 +138,12 @@ private:
 	 */
 	bool ResolveChangelist(const FSourceControlOperationRef& InOperation, const FSourceControlChangelistPtr& InChangelist, TArray<FString>& InOutFiles, FText& OutError) const;
 
-	/** Sync hooks (worker thread). */
-	bool BeforeIncomingUpdate(const TArray<FString>& IncomingRelative, TArray<FString>& OutInUse, FString& OutError);
-	void AfterIncomingUpdate(const TArray<FString>& UpdatedRelative);
+	/** Asks whether to sync and restart the editor. False, with the reason, if not. Game thread. */
+	bool ConfirmRestart(const TArray<FString>& TypePackages, FString& OutError) const;
+	/** After a sync that needs a restart: remembers the old versions still loaded, and restarts. Game thread. */
+	void RestartAfterSync();
+	/** False, with the reason, if the operation would put an old version, still loaded since a sync, over the new one. */
+	bool CheckNotStale(const FSourceControlOperationRef& InOperation, const TArray<FString>& InFiles, FText& OutError) const;
 
 	FString RepositoryPathOverride;
 	FGitUnrealConnectionPtr Connection;
@@ -167,4 +185,10 @@ private:
 
 	/** Packages a sync released (to reload after it), by package name. Game thread. */
 	TArray<TPair<TWeakObjectPtr<UPackage>, FName>> PackagesToReload;
+	/** The user agreed to a restart after the running sync. Set by BeforeIncomingUpdate, read by AfterIncomingUpdate. */
+	bool bRestartAfterSync = false;
+	/** Files a sync replaced while the editor kept the old version loaded, until the editor restarts. Game thread. */
+	TSet<FString> StaleFiles;
+	TFunction<bool(const TArray<FString>&)> ConfirmRestartOverride;
+	TFunction<void()> RestartOverride;
 };

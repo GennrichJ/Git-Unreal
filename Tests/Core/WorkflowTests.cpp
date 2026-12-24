@@ -157,7 +157,7 @@ GITUNREAL_TEST(FWorkflowKeepCheckedOutTest, "GitUnreal.Commit.Workflow.KeepCheck
 	// git-lfs's post-commit hook makes lockable files read-only when it doesn't know the lock.
 	SetReadOnly(A, true);
 
-	Result = F.Workflow->CheckIn({ "Content/A.uasset", "Content/B.uasset", "Content/New.uasset", "Content/Taken.uasset", "Notes.txt" }, "keep", {}, true);
+	Result = F.Workflow->CheckIn({ "Content/A.uasset", "Content/B.uasset", "Content/New.uasset", "Content/Taken.uasset", "Notes.txt" }, "keep", true);
 	TestTrue("check in (" + Result.Error + ")", Result.bSucceeded);
 	TestTrue("pushed", Result.bPushed);
 
@@ -192,21 +192,43 @@ GITUNREAL_TEST(FWorkflowStalePushTest, "GitUnreal.Commit.Workflow.StalePush")
 	}
 	GitUnrealTests::FTempRepo& Me = F.Me;
 
-	// 1. The server moved on in a different file: check-in syncs (merge) and pushes again.
+	// 1. The server moved on in a different file: check-in pushes a merge and leaves our files alone, even one
+	// that has local changes and is newer on the server.
 	FGitWorkflowResult Result = F.Workflow->CheckOut({ "Content/A.uasset" }, true);
 	TestTrue("check out A", Result.bSucceeded);
 	Me.WriteFile("Content/A.uasset", "a v2");
-	if (!TestTrue(F.Error, F.TeammatePushes({ { "Shared.txt", "shared, teammate" } })))
+	Me.WriteFile("Shared.txt", "shared, my work");
+	if (!TestTrue(F.Error, F.TeammatePushes({ { "Shared.txt", "shared, teammate" }, { "FromTeammate.txt", "new from teammate" } })))
 	{
 		return false;
 	}
 	Result = F.Workflow->CheckIn({ "Content/A.uasset" }, "A v2");
 	TestTrue("check in after the server moved (" + Result.Error + ")", Result.bSucceeded && Result.bPushed);
-	TestEqual("teammate's change arrived", Read(Me, "Shared.txt"), std::string("shared, teammate"));
-	TestEqual("server has our HEAD", GitOutput(Me, { "rev-parse", "origin/main" }), GitOutput(Me, { "rev-parse", "HEAD" }));
+	TestTrue("says the server has newer commits", Result.bServerHasNewer);
+	TestEqual("HEAD is our commit", GitOutput(Me, { "rev-parse", "HEAD" }), Result.CommitId);
+	TestEqual("our edit untouched", Read(Me, "Shared.txt"), std::string("shared, my work"));
+	TestFalse("teammate's new file not on disk yet", FileExists(JoinPath(Me.Root, "FromTeammate.txt")));
+	TestEqual("server: a merge of our commit and the teammate's", GitOutput(Me, { "log", "-1", "--format=%P", "origin/main" }),
+		Result.CommitId + " " + GitOutput(*F.Teammate, { "rev-parse", "HEAD" }));
+	TestEqual("server has our version", GitOutput(Me, { "cat-file", "-p", "origin/main:Content/A.uasset" }), std::string("a v2"));
+	TestEqual("server has the teammate's version", GitOutput(Me, { "cat-file", "-p", "origin/main:Shared.txt" }), std::string("shared, teammate"));
 	TestFalse("A unlocked after the push", F.Locks->GetState("Content/A.uasset").bLocked);
 
-	// 2. The server changed the same file: the merge conflicts, is undone, and every lock is kept.
+	// Still behind: checking in again works, and a sync then brings everything.
+	Result = F.Workflow->CheckOut({ "Content/C.uasset" }, true);
+	TestTrue("check out C while behind (" + Result.Error + ")", Result.bSucceeded);
+	Me.WriteFile("Content/C.uasset", "c v2");
+	Result = F.Workflow->CheckIn({ "Content/C.uasset" }, "C v2");
+	TestTrue("check in C while behind (" + Result.Error + ")", Result.bSucceeded && Result.bPushed);
+	Me.WriteFile("Shared.txt", "shared v1");
+	Result = F.Workflow->Sync({});
+	TestTrue("sync afterwards (" + Result.Error + ")", Result.bSucceeded);
+	TestEqual("teammate's change arrived", Read(Me, "Shared.txt"), std::string("shared, teammate"));
+	TestEqual("teammate's new file arrived", Read(Me, "FromTeammate.txt"), std::string("new from teammate"));
+	TestEqual("our changes kept", Read(Me, "Content/A.uasset") + ", " + Read(Me, "Content/C.uasset"), std::string("a v2, c v2"));
+	TestEqual("at the server's commit", GitOutput(Me, { "rev-parse", "HEAD" }), GitOutput(Me, { "rev-parse", "origin/main" }));
+
+	// 2. The server changed the same file: the merge conflicts, nothing is pushed, and every lock is kept.
 	Result = F.Workflow->CheckOut({ "Content/A.uasset" }, true);
 	TestTrue("check out A again (" + Result.Error + ")", Result.bSucceeded);
 	Me.WriteFile("Content/A.uasset", "a v3, mine");
@@ -261,7 +283,7 @@ GITUNREAL_TEST(FWorkflowStagedMergeTest, "GitUnreal.Commit.Workflow.StagedMerge"
 		TestTrue(When + ": edit still staged", Other && Other->IndexState == 'M');
 	};
 
-	// 1. The server moved on in another file: the check-in merges and pushes.
+	// 1. The server moved on in another file, and our commit couldn't be pushed: sync merges.
 	FGitWorkflowResult Result = F.Workflow->CheckOut({ "Content/A.uasset" }, true);
 	TestTrue("check out A (" + Result.Error + ")", Result.bSucceeded);
 	Me.WriteFile("Content/A.uasset", "a v2");
@@ -269,16 +291,29 @@ GITUNREAL_TEST(FWorkflowStagedMergeTest, "GitUnreal.Commit.Workflow.StagedMerge"
 	{
 		return false;
 	}
+	FGitProcess::SetFaultHook([](const std::vector<std::string>& Arguments)
+	{
+		FGitProcessFault Fault;
+		Fault.KillAfterSeconds = std::find(Arguments.begin(), Arguments.end(), "push") != Arguments.end() ? 0.0 : -1.0;
+		return Fault;
+	});
 	Result = F.Workflow->CheckIn({ "Content/A.uasset" }, "A v2");
-	TestTrue("check in with other files staged (" + Result.Error + ")", Result.bSucceeded && Result.bPushed);
+	FGitProcess::SetFaultHook(nullptr);
+	TestFalse("the push failed", Result.bSucceeded || Result.bPushed);
+	TestStagedKept("after the failed push");
+	Result = F.Workflow->Sync({});
+	TestTrue("sync with files staged (" + Result.Error + ")", Result.bSucceeded);
 	TestEqual("teammate's change arrived", Read(Me, "Shared.txt"), std::string("shared, teammate"));
 	TestEqual("teammate's new file arrived", Read(Me, "FromTeammate.txt"), std::string("new from teammate"));
 	TestEqual("our change kept", Read(Me, "Content/A.uasset"), std::string("a v2"));
-	TestEqual("server has our HEAD", GitOutput(Me, { "rev-parse", "origin/main" }), GitOutput(Me, { "rev-parse", "HEAD" }));
 	TestEqual("a merge: two parents", SplitWhitespace(GitOutput(Me, { "log", "-1", "--format=%P" })).size(), size_t(2));
-	TestFalse("staged asset not pushed", Me.Repository->RunGit({ "cat-file", "-e", "HEAD:Content/New.uasset" }).Succeeded());
-	TestFalse("A unlocked", F.Locks->GetState("Content/A.uasset").bLocked);
+	TestFalse("staged asset not committed", Me.Repository->RunGit({ "cat-file", "-e", "HEAD:Content/New.uasset" }).Succeeded());
 	TestStagedKept("after the merge");
+	Result = F.Workflow->CheckIn({ "Content/A.uasset" }, "push it");
+	TestTrue("check in again pushes (" + Result.Error + ")", Result.bSucceeded && Result.bPushed);
+	TestEqual("server has our HEAD", GitOutput(Me, { "rev-parse", "origin/main" }), GitOutput(Me, { "rev-parse", "HEAD" }));
+	TestFalse("A unlocked", F.Locks->GetState("Content/A.uasset").bLocked);
+	TestStagedKept("after the push");
 
 	// 2. A conflict changes nothing and keeps the lock.
 	Result = F.Workflow->CheckOut({ "Content/A.uasset" }, true);
@@ -517,6 +552,22 @@ GITUNREAL_TEST(FWorkflowLfsTest, "GitUnreal.Commit.Workflow.Lfs")
 		Result = ThirdWorkflow.Sync({});
 		TestFalse("sync reports missing LFS content", Result.bSucceeded);
 		TestTrue("pointer file named", Has(Result.BlockingPaths, "Data.bin"));
+	}
+
+	// The server moved on: the merge pushed in our place still brings our LFS content along.
+	if (!TestTrue("teammate pull", Teammate.Repository->RunGit({ "pull", "-q", "--no-rebase" }, true).Succeeded())
+		|| !TestTrue(F.Error, F.TeammatePushes({ { "Shared.txt", "shared, teammate" } })))
+	{
+		return false;
+	}
+	Me.WriteFile("Data.bin", "binary content v3");
+	Result = F.Workflow->CheckIn({ "Data.bin" }, "lfs file v3");
+	TestTrue("check in v3 after the server moved (" + Result.Error + ")", Result.bSucceeded && Result.bServerHasNewer);
+	{
+		FGitWorkflow TeammateWorkflow(Teammate.Repository, nullptr, FGitWorkflowSettings());
+		Result = TeammateWorkflow.Sync({});
+		TestTrue("teammate sync v3 (" + Result.Error + ")", Result.bSucceeded);
+		TestEqual("teammate has v3", Read(Teammate, "Data.bin"), std::string("binary content v3"));
 	}
 	return true;
 }

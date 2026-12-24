@@ -17,8 +17,8 @@ public:
 	virtual bool UpdateStates() const override;
 
 protected:
-	/** Re-reads states for the command's files (plus everything changed or locked). */
-	bool RefreshStates(FGitUnrealCommand& Command, bool bHistory = false, bool bForceLockRefresh = false);
+	/** Re-reads states for the command's files (plus everything changed or locked, and with bIncludeIncoming what is newer on the server). */
+	bool RefreshStates(FGitUnrealCommand& Command, bool bHistory = false, bool bForceLockRefresh = false, bool bIncludeIncoming = false);
 	/** Copies a workflow result's error, blocking files and notes into the command. */
 	static void ReportWorkflowResult(FGitUnrealCommand& Command, const FGitWorkflowResult& Result);
 	/**
@@ -135,6 +135,21 @@ public:
 	using FGitUnrealWorkerBase::FGitUnrealWorkerBase;
 	virtual FName GetName() const override { return "Sync"; }
 	virtual bool Execute(FGitUnrealCommand& Command) override;
+};
+
+/**
+ * Asked by the editor's Sync Content before it syncs. It reloads the packages named here itself, right after the sync
+ * and even if that was refused. Naming none leaves reloading to FGitUnrealProvider::AfterIncomingUpdate. A provider
+ * that doesn't support this operation gets every loaded asset reloaded.
+ */
+class FGitUnrealSyncPreviewWorker : public FGitUnrealWorkerBase
+{
+public:
+	using FGitUnrealWorkerBase::FGitUnrealWorkerBase;
+	virtual FName GetName() const override { return "SyncPreview"; }
+	virtual bool Execute(FGitUnrealCommand& Command) override { return Command.Connection.IsValid(); }
+	virtual bool UpdateStates() const override { return false; }
+	virtual bool IsReadOnly() const override { return true; }
 };
 
 class FGitUnrealResolveWorker : public FGitUnrealWorkerBase

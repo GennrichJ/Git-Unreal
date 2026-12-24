@@ -30,6 +30,7 @@ public class GitUnrealEditor : ModuleRules
 			"SourceControl",
 			"SourceControlWindows",
 			"ToolMenus",
+			"ToolWidgets",
 			"UnrealEd",
 		});
 

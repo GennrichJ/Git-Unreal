@@ -38,13 +38,14 @@ bool FGitUnrealWorkerBase::UpdateStates() const
 	return Provider.ApplyStates(States, Summary);
 }
 
-bool FGitUnrealWorkerBase::RefreshStates(FGitUnrealCommand& Command, bool bHistory, bool bForceLockRefresh)
+bool FGitUnrealWorkerBase::RefreshStates(FGitUnrealCommand& Command, bool bHistory, bool bForceLockRefresh, bool bIncludeIncoming)
 {
 	FGitUnrealStatusRequest Request;
 	Request.Files = Command.Files;
 	Request.AlsoRefresh = Command.PreviouslyInteresting;
 	Request.bHistory = bHistory;
 	Request.bForceLockRefresh = bForceLockRefresh;
+	Request.bIncludeIncoming = bIncludeIncoming;
 	return GitUnrealQueryStates(*Command.Connection, Request, States, Summary, Command.ErrorMessages);
 }
 
@@ -237,7 +238,7 @@ bool FGitUnrealCheckInWorker::Execute(FGitUnrealCommand& Command)
 		return false;
 	}
 	const TSharedRef<FCheckIn> Operation = StaticCastSharedRef<FCheckIn>(Command.Operation);
-	const FGitWorkflowResult Result = Command.Connection->Workflow->CheckIn(Paths, ToStd(Operation->GetDescription().ToString()), {}, Operation->GetKeepCheckedOut());
+	const FGitWorkflowResult Result = Command.Connection->Workflow->CheckIn(Paths, ToStd(Operation->GetDescription().ToString()), Operation->GetKeepCheckedOut());
 	ReportWorkflowResult(Command, Result);
 	if (Result.bSucceeded)
 	{
@@ -251,7 +252,7 @@ bool FGitUnrealCheckInWorker::Execute(FGitUnrealCommand& Command)
 	{
 		Command.Connection->LastFetch = FPlatformTime::Seconds();
 	}
-	RefreshStates(Command);
+	RefreshStates(Command, false, false, Result.bServerHasNewer);
 	return Result.bSucceeded;
 }
 

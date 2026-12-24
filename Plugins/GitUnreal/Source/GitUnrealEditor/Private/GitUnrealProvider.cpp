@@ -9,6 +9,13 @@
 #include "GitUnrealState.h"
 #include "GitUnrealWorkers.h"
 #include "GitUnrealWorkflow.h"
+#include "Dialog/SMessageDialog.h"
+#include "Editor.h"
+#include "Engine/Blueprint.h"
+#include "Engine/Level.h"
+#include "Engine/UserDefinedEnum.h"
+#include "Engine/World.h"
+#include "ExternalPackageHelper.h"
 #include "Framework/Application/SlateApplication.h"
 #include "HAL/Event.h"
 #include "HAL/FileManager.h"
@@ -22,9 +29,12 @@
 #include "ScopedSourceControlProgress.h"
 #include "SourceControlHelpers.h"
 #include "SourceControlOperations.h"
+#include "StructUtils/UserDefinedStruct.h"
 #include "UObject/Linker.h"
 #include "UObject/Package.h"
 #include "UObject/UObjectGlobals.h"
+#include "UObject/UObjectHash.h"
+#include "UnrealEdMisc.h"
 #if SOURCE_CONTROL_WITH_SLATE
 #include "Widgets/SBoxPanel.h"
 #include "Widgets/Text/STextBlock.h"
@@ -346,6 +356,7 @@ TSharedPtr<IGitUnrealWorker, ESPMode::ThreadSafe> FGitUnrealProvider::CreateWork
 		{ "Revert", &ProviderMakeWorker<FGitUnrealRevertWorker> },
 		{ "RevertUnchanged", &ProviderMakeWorker<FGitUnrealRevertUnchangedWorker> },
 		{ "Sync", &ProviderMakeWorker<FGitUnrealSyncWorker> },
+		{ "SyncPreview", &ProviderMakeWorker<FGitUnrealSyncPreviewWorker> },
 		{ "Resolve", &ProviderMakeWorker<FGitUnrealResolveWorker> },
 	};
 	if (const auto* Factory = Factories.Find(OperationName))
@@ -357,7 +368,7 @@ TSharedPtr<IGitUnrealWorker, ESPMode::ThreadSafe> FGitUnrealProvider::CreateWork
 
 bool FGitUnrealProvider::CanExecuteOperation(const FSourceControlOperationRef& InOperation) const
 {
-	static const TSet<FName> Supported = { "Connect", "UpdateStatus", "UpdateChangelistsStatus", "CheckOut", "CheckIn", "MarkForAdd", "Delete", "Revert", "RevertUnchanged", "Sync", "Resolve" };
+	static const TSet<FName> Supported = { "Connect", "UpdateStatus", "UpdateChangelistsStatus", "CheckOut", "CheckIn", "MarkForAdd", "Delete", "Revert", "RevertUnchanged", "Sync", "SyncPreview", "Resolve" };
 	return Supported.Contains(InOperation->GetName());
 }
 
@@ -394,6 +405,15 @@ ECommandResult::Type FGitUnrealProvider::Execute(const FSourceControlOperationRe
 	{
 		FMessageLog("SourceControl").Error(ChangelistError);
 		InOperation->AddErrorMessge(ChangelistError);
+		InOperationCompleteDelegate.ExecuteIfBound(InOperation, ECommandResult::Failed);
+		return ECommandResult::Failed;
+	}
+
+	FText StaleError;
+	if (!CheckNotStale(InOperation, Files, StaleError))
+	{
+		FMessageLog("SourceControl").Error(StaleError);
+		InOperation->AddErrorMessge(StaleError);
 		InOperationCompleteDelegate.ExecuteIfBound(InOperation, ECommandResult::Failed);
 		return ECommandResult::Failed;
 	}
@@ -797,8 +817,57 @@ void FGitUnrealProvider::ProcessGameThreadWork(bool bIncludeLater)
 // ---------------------------------------------------------------------------------------------------------
 // Sync hooks: loaded assets about to be overwritten
 
+namespace GitUnrealProviderPrivate
+{
+	bool ProviderIsExternalPackage(const FString& PackageName)
+	{
+		return PackageName.Contains(FPackagePath::GetExternalActorsFolderName()) || PackageName.Contains(FPackagePath::GetExternalObjectsFolderName());
+	}
+
+	/**
+	 * Blueprints and user-defined structs and enums. Reloading one replaces a type that other loaded assets are
+	 * built on, and recompiles them; the engine can crash doing that. Level Blueprints don't count: a map is
+	 * reloaded by closing and opening it.
+	 */
+	bool ProviderDefinesTypes(UPackage* Package)
+	{
+		if (UWorld::FindWorldInPackage(Package))
+		{
+			return false;
+		}
+		bool bFound = false;
+		ForEachObjectWithPackage(Package, [&bFound](UObject* Object)
+		{
+			bFound = Object->IsA<UBlueprint>() || Object->IsA<UUserDefinedStruct>() || Object->IsA<UUserDefinedEnum>();
+			return !bFound;
+		});
+		return bFound;
+	}
+
+	/** The open map has unsaved changes, in the map itself or in one of its actors saved as separate files. */
+	bool ProviderIsWorldDirty(const UWorld& World)
+	{
+		if (World.GetPackage()->IsDirty())
+		{
+			return true;
+		}
+		if (World.PersistentLevel)
+		{
+			for (const UPackage* Package : World.PersistentLevel->GetLoadedExternalObjectPackages())
+			{
+				if (Package && Package->IsDirty())
+				{
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+}
+
 bool FGitUnrealProvider::BeforeIncomingUpdate(const TArray<FString>& IncomingRelative, TArray<FString>& OutInUse, FString& OutError)
 {
+	bRestartAfterSync = false;
 	const FGitUnrealConnectionPtr Current = Connection;
 	if (!Current.IsValid() || IncomingRelative.Num() == 0)
 	{
@@ -810,18 +879,39 @@ bool FGitUnrealProvider::BeforeIncomingUpdate(const TArray<FString>& IncomingRel
 		Absolute.Add(GitUnrealUe::ToUe(Current->Repository->ToAbsolutePath(GitUnrealUe::ToStd(Relative))));
 	}
 	TArray<FString> InUseAbsolute;
-	const bool bRan = RunOnGameThreadAndWait([this, &Absolute, &InUseAbsolute]()
+	bool bConfirmed = true;
+	const bool bRan = RunOnGameThreadAndWait([this, &Absolute, &InUseAbsolute, &bConfirmed, &OutError]()
 	{
+		using namespace GitUnrealProviderPrivate;
+
+		// Actors saved as separate files can't be reloaded on their own: the open map is reloaded instead.
+		UWorld* World = GEditor ? GEditor->GetEditorWorldContext().World() : nullptr;
+		const FString WorldName = World ? World->GetPackage()->GetName() : FString();
+		const FString WorldActors = World ? ULevel::GetExternalActorsPath(WorldName) + TEXT("/") : FString();
+		const FString WorldObjects = World ? FExternalPackageHelper::GetExternalObjectsPath(WorldName) + TEXT("/") : FString();
+		const bool bWorldDirty = World && ProviderIsWorldDirty(*World);
+		bool bReloadWorld = false;
+
 		// Loaded packages keep their file open for lazy loading, and Windows won't let git replace an open
 		// file. Unsaved ones must not be overwritten at all. Clean ones are fully loaded, released, and
 		// reloaded after the sync.
 		TArray<UObject*> ToReset;
+		TArray<FString> TypePackages;
 		for (const FString& File : Absolute)
 		{
 			FString PackageName;
 			if (!FPackageName::TryConvertFilenameToLongPackageName(File, PackageName))
 			{
 				continue;
+			}
+			if (World && (PackageName.StartsWith(WorldActors) || PackageName.StartsWith(WorldObjects)))
+			{
+				bReloadWorld = true;
+				if (bWorldDirty)
+				{
+					InUseAbsolute.Add(File); // reloading the map would lose its unsaved changes
+					continue;
+				}
 			}
 			UPackage* Package = FindPackage(nullptr, *PackageName);
 			if (!Package)
@@ -838,10 +928,27 @@ bool FGitUnrealProvider::BeforeIncomingUpdate(const TArray<FString>& IncomingRel
 				Package->FullyLoad();
 			}
 			ToReset.Add(Package);
+			if (ProviderDefinesTypes(Package))
+			{
+				TypePackages.Add(PackageName);
+			}
 		}
 		if (InUseAbsolute.Num() > 0)
 		{
 			return; // the sync will be refused; leave everything loaded as it is
+		}
+		if (TypePackages.Num() > 0)
+		{
+			bConfirmed = ConfirmRestart(TypePackages, OutError);
+			if (!bConfirmed)
+			{
+				return;
+			}
+			bRestartAfterSync = true;
+		}
+		if (bReloadWorld)
+		{
+			ToReset.AddUnique(World->GetPackage());
 		}
 		for (UObject* Package : ToReset)
 		{
@@ -858,23 +965,112 @@ bool FGitUnrealProvider::BeforeIncomingUpdate(const TArray<FString>& IncomingRel
 	{
 		OutInUse.Add(GitUnrealUe::ToUe(Current->Repository->ToRelativePath(GitUnrealUe::ToStd(File))));
 	}
+	return bConfirmed;
+}
+
+bool FGitUnrealProvider::ConfirmRestart(const TArray<FString>& TypePackages, FString& OutError) const
+{
+	constexpr int32 MaxNames = 10;
+	TArray<FString> Shown = TypePackages;
+	Shown.SetNum(FMath::Min(Shown.Num(), MaxNames));
+	const FString More = TypePackages.Num() > MaxNames ? FString::Printf(TEXT(" and %d more"), TypePackages.Num() - MaxNames) : FString();
+	if (ConfirmRestartOverride)
+	{
+		OutError = TEXT("cancelled; nothing was changed");
+		return ConfirmRestartOverride(TypePackages);
+	}
+	if (FApp::IsUnattended() || IsRunningCommandlet() || !FSlateApplication::IsInitialized())
+	{
+		OutError = FString::Printf(TEXT("these Blueprints are loaded and have newer versions, which needs an editor restart; nothing was changed: %s%s"), *FString::Join(Shown, TEXT(", ")), *More);
+		return false;
+	}
+	const TSharedRef<SMessageDialog> Dialog = SNew(SMessageDialog)
+		.Title(LOCTEXT("SyncRestartTitle", "Sync and Restart Editor"))
+		.Message(FText::Format(LOCTEXT("SyncRestartMessage", "The server has newer versions of Blueprints that are loaded:\n\n{0}{1}\n\nReplacing loaded Blueprints can crash the editor, so it has to restart after this sync. You will be asked to save any unsaved changes first."),
+			FText::FromString(FString::Join(Shown, TEXT("\n"))), FText::FromString(More)))
+		.Buttons({
+			SMessageDialog::FButton(LOCTEXT("SyncRestartConfirm", "Sync and Restart Editor")).SetPrimary(true),
+			SMessageDialog::FButton(LOCTEXT("SyncRestartCancel", "Cancel")) });
+	OutError = TEXT("cancelled; nothing was changed");
+	return Dialog->ShowModal() == 0; // closing the window counts as Cancel
+}
+
+void FGitUnrealProvider::RestartAfterSync()
+{
+	bool bMissingContent = false;
+	for (const TPair<TWeakObjectPtr<UPackage>, FName>& Entry : PackagesToReload)
+	{
+		UPackage* Package = Entry.Key.Get();
+		FString Filename;
+		if (!Package || !FPackageName::TryConvertLongPackageNameToFilename(Entry.Value.ToString(), Filename, UWorld::FindWorldInPackage(Package) ? FPackageName::GetMapPackageExtension() : FPackageName::GetAssetPackageExtension()))
+		{
+			continue;
+		}
+		Filename = FPaths::ConvertRelativePathToFull(Filename);
+		StaleFiles.Add(Filename);
+		const std::string Relative = Connection.IsValid() ? Connection->Repository->ToRelativePath(GitUnrealUe::ToStd(Filename)) : std::string();
+		bMissingContent |= !Relative.empty() && Connection->Workflow->IsLfsPointerFile(Relative);
+	}
+	PackagesToReload.Reset();
+	if (bMissingContent)
+	{
+		FMessageLog("SourceControl").Warning(LOCTEXT("NotRestarted", "The editor wasn't restarted, because the content of some synced assets hasn't been downloaded. Run git lfs pull, then restart the editor. Until then it shows the old versions."));
+		return;
+	}
+	if (RestartOverride)
+	{
+		RestartOverride();
+		return;
+	}
+	FMessageLog("SourceControl").Info(LOCTEXT("Restarting", "Restarting the editor to load the synced Blueprints."));
+	FUnrealEdMisc::Get().RestartEditor(/*bWarn*/ false); // offers to save first; cancelling that keeps the editor open
+}
+
+bool FGitUnrealProvider::CheckNotStale(const FSourceControlOperationRef& InOperation, const TArray<FString>& InFiles, FText& OutError) const
+{
+	const FName Name = InOperation->GetName();
+	if (StaleFiles.Num() == 0 || (Name != "CheckOut" && Name != "CheckIn" && Name != "MarkForAdd"))
+	{
+		return true;
+	}
+	for (const FString& File : InFiles)
+	{
+		if (StaleFiles.Contains(FPaths::ConvertRelativePathToFull(File)))
+		{
+			OutError = FText::Format(LOCTEXT("StaleFile", "Restart the editor first: a sync brought a newer version of {0}, but the editor still has the old one loaded. Saving it would undo the newer version. Nothing was done."), FText::FromString(File));
+			return false;
+		}
+	}
 	return true;
 }
 
 void FGitUnrealProvider::AfterIncomingUpdate(const TArray<FString>& UpdatedRelative)
 {
-	// Reload on a later frame: when the editor's own sync flow called us, it reloads the packages it released
-	// right after the operation returns, and must not find them already replaced.
-	RunOnGameThreadLater([this]()
+	// Reload on a later frame, outside the editor's own sync flow, which is still running.
+	RunOnGameThreadLater([this, bRestart = bRestartAfterSync]()
 	{
+		using namespace GitUnrealProviderPrivate;
+		if (bRestart)
+		{
+			RestartAfterSync();
+			return;
+		}
+		UWorld* World = GEditor ? GEditor->GetEditorWorldContext().World() : nullptr;
+		UPackage* WorldPackage = World ? World->GetPackage() : nullptr;
+		const bool bReloadWorld = WorldPackage && PackagesToReload.ContainsByPredicate([WorldPackage](const TPair<TWeakObjectPtr<UPackage>, FName>& Entry) { return Entry.Key.Get() == WorldPackage; });
+
 		TArray<UPackage*> ToReload;
-		TArray<UPackage*> ToUnload;
+		TArray<TWeakObjectPtr<UPackage>> ToUnload; // weak: reloading collects garbage
 		for (const TPair<TWeakObjectPtr<UPackage>, FName>& Entry : PackagesToReload)
 		{
 			UPackage* Package = Entry.Key.Get();
 			if (!Package || Package->GetFName() != Entry.Value)
 			{
 				continue; // gone, or already reloaded by the editor (old packages are renamed when replaced)
+			}
+			if (bReloadWorld && ProviderIsExternalPackage(Package->GetName()))
+			{
+				continue; // comes and goes with the map
 			}
 			FString Filename;
 			if (FPackageName::DoesPackageExist(Package->GetName(), &Filename))
@@ -898,9 +1094,17 @@ void FGitUnrealProvider::AfterIncomingUpdate(const TArray<FString>& UpdatedRelat
 		{
 			UPackageTools::ReloadPackages(ToReload);
 		}
-		if (ToUnload.Num() > 0)
+		TArray<UPackage*> StillLoaded;
+		for (const TWeakObjectPtr<UPackage>& Package : ToUnload)
 		{
-			UPackageTools::UnloadPackages(ToUnload);
+			if (Package.IsValid())
+			{
+				StillLoaded.Add(Package.Get());
+			}
+		}
+		if (StillLoaded.Num() > 0)
+		{
+			UPackageTools::UnloadPackages(StillLoaded);
 		}
 	});
 }

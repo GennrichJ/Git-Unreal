@@ -11,7 +11,7 @@
 class FGitRepository;
 
 /**
- * Called by Sync (and by CheckIn's sync) after the incoming files are known and before anything is written.
+ * Called by Sync after the incoming files are known and before anything is written.
  * The editor uses it to release file handles of loaded assets about to change, and returns the files that
  * must not be overwritten (assets with unsaved changes) in OutInUse. Returning false cancels the sync.
  * Runs on the calling (worker) thread; marshal to the UI thread inside if needed.
@@ -60,6 +60,9 @@ struct FGitWorkflowResult
 
 	/** Check-in: true once the commit is on the server. */
 	bool bPushed = false;
+
+	/** Check-in: the server had newer commits, which our files on disk don't have yet. A sync brings them. */
+	bool bServerHasNewer = false;
 };
 
 /**
@@ -69,7 +72,7 @@ struct FGitWorkflowResult
  * - Revert backs files up before restoring them, keeps reverted new files on disk, then unlocks.
  * - CheckIn commits only the given files (git's own temporary index, `commit --only`), refuses lockable
  *   files we don't hold (asking the server first), refuses to push without the git-lfs pre-push hook, and unlocks only after the
- *   push succeeded (or keeps the locks, if asked to).
+ *   push succeeded (or keeps the locks, if asked to). It never changes files on disk, even when the server moved on.
  * - Sync never stashes and never overwrites: it refuses when an incoming file is changed locally or in use,
  *   and checks afterwards that no LFS pointer file was left in place of content.
  *
@@ -99,15 +102,16 @@ public:
 
 	/**
 	 * Commits exactly these files with Message (a rename is two files: the new one and the deleted one), pushes to the upstream
-	 * branch, then releases our locks on them. If the push is rejected because the server moved on, it
-	 * syncs (with PathsInUse, see Sync) and pushes once more. If the push fails, the commit stays local and
-	 * every lock is kept.
+	 * branch, then releases our locks on them. If the push is rejected because the server moved on, it merges
+	 * with the server's commits without touching our branch, index or files, and pushes that merge; our branch
+	 * is then behind until the next Sync. If the push fails, or the merge conflicts, the commit stays local
+	 * and every lock is kept.
 	 *
 	 * With bKeepCheckedOut, our locks stay after the push too, and new lockable files are locked. Files the
 	 * check-in deleted are released either way. A new file that can't be locked is reported in Messages; the
 	 * check-in still succeeded.
 	 */
-	FGitWorkflowResult CheckIn(const std::vector<std::string>& RelativePaths, const std::string& Message, const std::vector<std::string>& PathsInUse = std::vector<std::string>(), bool bKeepCheckedOut = false);
+	FGitWorkflowResult CheckIn(const std::vector<std::string>& RelativePaths, const std::string& Message, bool bKeepCheckedOut = false);
 
 	/**
 	 * Fetches and brings the branch up to date with its upstream: fast-forward, or a merge when there are
@@ -131,7 +135,13 @@ public:
 private:
 	bool CheckUpstream(std::string& OutError) const;
 	bool CheckLfsPrePushHook(std::string& OutError) const;
-	bool Push(std::string& OutError, bool& bOutRejectedAsStale);
+	/** Pushes Commit (HEAD or a commit id) to the upstream branch. */
+	bool Push(std::string& OutError, bool& bOutRejectedAsStale, const std::string& Commit = "HEAD");
+	/**
+	 * Makes a commit that merges HEAD with the upstream (as of the last fetch). Only adds objects to the repository:
+	 * HEAD, the index and the working tree stay as they are. On a conflict, OutConflicts names the files.
+	 */
+	bool CreateUpstreamMerge(std::string& OutCommitId, std::vector<std::string>& OutConflicts, std::string& OutError);
 	/**
 	 * Merges the upstream while files are staged, which `git merge` refuses. The merge commit is built without
 	 * the index or working tree, then fast-forwarded to, which keeps staged and local changes to other files.

@@ -219,11 +219,11 @@ bool FGitWorkflow::IsLfsPointerFile(const std::string& RelativePath) const
 	return Bytes.size() >= PrefixLength && std::memcmp(Bytes.data(), Prefix, PrefixLength) == 0;
 }
 
-bool FGitWorkflow::Push(std::string& OutError, bool& bOutRejectedAsStale)
+bool FGitWorkflow::Push(std::string& OutError, bool& bOutRejectedAsStale, const std::string& Commit)
 {
 	bOutRejectedAsStale = false;
 	const FGitProcessResult Result = Repository->RunGit(
-		{ "push", "--porcelain", Repository->GetUpstreamRemote(), "HEAD:" + Repository->GetUpstreamMergeRef() },
+		{ "push", "--porcelain", Repository->GetUpstreamRemote(), Commit + ":" + Repository->GetUpstreamMergeRef() },
 		false, Settings.NetworkTimeoutSeconds);
 	if (Result.Succeeded())
 	{
@@ -241,8 +241,9 @@ bool FGitWorkflow::Push(std::string& OutError, bool& bOutRejectedAsStale)
 	return false;
 }
 
-bool FGitWorkflow::MergeUpstreamKeepingStaged(std::vector<std::string>& OutConflicts, std::string& OutError)
+bool FGitWorkflow::CreateUpstreamMerge(std::string& OutCommitId, std::vector<std::string>& OutConflicts, std::string& OutError)
 {
+	OutCommitId.clear();
 	const std::vector<std::string> Commits = SplitLines(Repository->RunGit({ "rev-parse", "HEAD", "@{upstream}" }).StdOutString());
 	if (Commits.size() != 2)
 	{
@@ -255,7 +256,7 @@ bool FGitWorkflow::MergeUpstreamKeepingStaged(std::vector<std::string>& OutConfl
 	if (Merged.bLaunched && !Merged.bTimedOut && Merged.ExitCode == 1 && Fields.size() > 1)
 	{
 		OutConflicts.assign(Fields.begin() + 1, Fields.end());
-		OutError = "your unpushed commits conflict with the server in " + WorkflowJoin(OutConflicts) + "; nothing was changed";
+		OutError = "your unpushed commits conflict with the server in " + WorkflowJoin(OutConflicts) + "; no files were changed";
 		return false;
 	}
 	if (!Merged.Succeeded() || Fields.empty())
@@ -263,12 +264,29 @@ bool FGitWorkflow::MergeUpstreamKeepingStaged(std::vector<std::string>& OutConfl
 		OutError = "merging failed (" + Merged.Describe() + ")";
 		return false;
 	}
-	const FGitProcessResult Commit = Repository->RunGit({ "commit-tree", Fields[0], "-p", Commits[0], "-p", Commits[1], "-m",
-		"Merge branch '" + Repository->GetBranch() + "' of " + Repository->GetUpstreamRemote() });
-	const std::string CommitId = Trim(Commit.StdOutString());
-	if (!Commit.Succeeded() || CommitId.empty())
+	std::vector<std::string> Arguments = { "commit-tree", Fields[0], "-p", Commits[0], "-p", Commits[1], "-m",
+		"Merge branch '" + Repository->GetBranch() + "' of " + Repository->GetUpstreamRemote() };
+	// commit-tree ignores commit.gpgsign, but a server that requires signed commits would reject the merge.
+	if (Trim(Repository->RunGit({ "config", "--type=bool", "commit.gpgsign" }).StdOutString()) == "true")
 	{
-		OutError = "creating the merge commit failed (" + Commit.Describe() + ")";
+		Arguments.push_back("-S");
+	}
+	const FGitProcessResult Commit = Repository->RunGit(Arguments);
+	OutCommitId = Trim(Commit.StdOutString());
+	if (!Commit.Succeeded() || OutCommitId.empty())
+	{
+		OutCommitId.clear();
+		OutError = "creating the merge commit failed (" + Commit.Describe() + ")" + WorkflowPassphraseHint(Commit);
+		return false;
+	}
+	return true;
+}
+
+bool FGitWorkflow::MergeUpstreamKeepingStaged(std::vector<std::string>& OutConflicts, std::string& OutError)
+{
+	std::string CommitId;
+	if (!CreateUpstreamMerge(CommitId, OutConflicts, OutError))
+	{
 		return false;
 	}
 	const FGitProcessResult Updated = Repository->RunGit({ "merge", "--ff-only", "-q", CommitId }, true, Settings.NetworkTimeoutSeconds);
@@ -531,7 +549,7 @@ FGitWorkflowResult FGitWorkflow::Revert(const std::vector<std::string>& Relative
 	return Out;
 }
 
-FGitWorkflowResult FGitWorkflow::CheckIn(const std::vector<std::string>& RelativePaths, const std::string& Message, const std::vector<std::string>& PathsInUse, bool bKeepCheckedOut)
+FGitWorkflowResult FGitWorkflow::CheckIn(const std::vector<std::string>& RelativePaths, const std::string& Message, bool bKeepCheckedOut)
 {
 	FGitWorkflowResult Out;
 	std::string Error;
@@ -711,30 +729,30 @@ FGitWorkflowResult FGitWorkflow::CheckIn(const std::vector<std::string>& Relativ
 	const FGitProcessResult Head = Repository->RunGit({ "rev-parse", "HEAD" });
 	Out.CommitId = Trim(Head.StdOutString());
 
+	// When the server moved on, push a merge made inside git instead of syncing: a sync here would replace files
+	// the editor has loaded, for a check-in that has nothing to do with them. Someone may push again meanwhile.
 	bool bStale = false;
-	if (!Push(Error, bStale))
+	bool bPushed = Push(Error, bStale);
+	for (int Attempt = 0; !bPushed && bStale && Attempt < 3; ++Attempt)
 	{
-		if (!bStale)
+		Out.bServerHasNewer = true;
+		std::string MergeId;
+		if (!Fetch(Error) || !CreateUpstreamMerge(MergeId, Out.BlockingPaths, Error))
 		{
-			Out.Error = "committed locally but not pushed; locks are kept: " + Error;
-			return Out;
+			break;
 		}
-		Out.Messages.push_back("The server has newer commits; syncing before pushing again.");
-		const FGitWorkflowResult Synced = Sync(PathsInUse);
-		Out.Messages.insert(Out.Messages.end(), Synced.Messages.begin(), Synced.Messages.end());
-		if (!Synced.bSucceeded)
-		{
-			Out.BlockingPaths = Synced.BlockingPaths;
-			Out.Error = "committed locally but not pushed; locks are kept. Sync failed: " + Synced.Error;
-			return Out;
-		}
-		if (!Push(Error, bStale))
-		{
-			Out.Error = "committed locally but not pushed; locks are kept: " + Error;
-			return Out;
-		}
+		bPushed = Push(Error, bStale, MergeId);
+	}
+	if (!bPushed)
+	{
+		Out.Error = "committed locally but not pushed; locks are kept: " + Error;
+		return Out;
 	}
 	Out.bPushed = true;
+	if (Out.bServerHasNewer)
+	{
+		Out.Messages.push_back("The server has newer commits. Yours was merged with them there; your other files stay as they are until you sync.");
+	}
 
 	if (LockManager && !Lockable.empty())
 	{
