@@ -958,6 +958,72 @@ GITUNREAL_TEST(FFaultSyncKilledTest, "GitUnreal.Commit.Fault.SyncKilled")
 	return true;
 }
 
+// A sync that fails after replacing files must still tell the editor which, and one that replaced nothing must not.
+GITUNREAL_TEST(FFaultSyncReportsFilesTest, "GitUnreal.Commit.Fault.SyncReportsFiles")
+{
+	if (SkipUnlessCommitsAllowed(*this))
+	{
+		return true;
+	}
+	FWorkflowFixture F;
+	if (!TestTrue(F.Error, F.Setup()) || !TestTrue(F.Error, F.TeammatePushes({ { "Shared.txt", "shared v2" }, { "Other.txt", "other v2" } })))
+	{
+		return false;
+	}
+	std::vector<std::vector<std::string>> Reports;
+	FGitWorkflowSettings Settings;
+	Settings.AfterIncomingUpdate = [&Reports](const std::vector<std::string>& Paths) { Reports.push_back(Paths); };
+	FGitWorkflow Workflow(F.Me.Repository, nullptr, Settings);
+	const std::string HeadBefore = FaultLocalHead(F);
+
+	// Git refuses to start: nothing replaced, nothing reported.
+	const std::string IndexLock = JoinPath(F.Me.Repository->GetGitDir(), "index.lock");
+	F.Me.WriteFile(".git/index.lock", "");
+	FGitWorkflowResult Result = Workflow.Sync({});
+	TestTrue("sync with a locked index fails", !Result.bSucceeded && FaultLocalHead(F) == HeadBefore);
+	TestEqual("nothing reported", Reports.size(), size_t(0));
+
+	// Stopped partway: one file replaced, HEAD where it was.
+	{
+		FScopedGitFault Fault([&F](const std::vector<std::string>& Arguments)
+		{
+			if (FaultHasArgument(Arguments, "merge"))
+			{
+				F.Me.WriteFile("Shared.txt", "shared v2");
+			}
+			return FGitProcessFault();
+		});
+		Result = Workflow.Sync({});
+	}
+	TestTrue("sync stopped partway fails", !Result.bSucceeded && FaultLocalHead(F) == HeadBefore);
+	TestTrue("only the replaced file reported", Reports.size() == 1 && Reports[0] == std::vector<std::string>{ "Shared.txt" });
+	RemoveFile(IndexLock);
+	F.Me.WriteFile("Shared.txt", "shared v1");
+	Reports.clear();
+
+	// Done, but the answer was lost.
+	{
+		FScopedGitFault Fault(FaultLoseAnswer("merge"));
+		Result = Workflow.Sync({});
+	}
+	TestTrue("sync with a lost answer fails", !Result.bSucceeded && FaultLocalHead(F) != HeadBefore);
+	TestTrue("both files reported", Reports.size() == 1 && Has(Reports[0], "Shared.txt") && Has(Reports[0], "Other.txt"));
+	Reports.clear();
+
+	// Updated, but the LFS check failed.
+	if (!TestTrue(F.Error, F.TeammatePushes({ { "Shared.txt", "shared v3" } })))
+	{
+		return false;
+	}
+	{
+		FScopedGitFault Fault(FaultLoseAnswer("filter")); // git check-attr filter
+		Result = Workflow.Sync({});
+	}
+	TestTrue("sync with a failed LFS check fails (" + Result.Error + ")", !Result.bSucceeded && Read(F.Me, "Shared.txt") == "shared v3");
+	TestTrue("the file reported once", Reports.size() == 1 && Has(Reports[0], "Shared.txt"));
+	return true;
+}
+
 GITUNREAL_TEST(FFaultRevertKilledTest, "GitUnreal.Commit.Fault.RevertKilled")
 {
 	if (SkipUnlessCommitsAllowed(*this))

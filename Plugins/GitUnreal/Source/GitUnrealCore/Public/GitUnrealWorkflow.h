@@ -19,7 +19,10 @@ class FGitRepository;
  */
 using FGitBeforeIncomingUpdate = std::function<bool(const std::vector<std::string>& IncomingPaths, std::vector<std::string>& OutInUse, std::string& OutError)>;
 
-/** Called after a sync wrote the incoming files (for example to reload assets). Worker thread. */
+/**
+ * Called after a sync wrote incoming files (for example to reload assets), also if the sync then failed. After a
+ * failure some of them may lack their LFS content (see IsLfsPointerFile). Worker thread.
+ */
 using FGitAfterIncomingUpdate = std::function<void(const std::vector<std::string>& UpdatedPaths)>;
 
 struct FGitWorkflowSettings

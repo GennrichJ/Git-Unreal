@@ -923,6 +923,49 @@ FGitWorkflowResult FGitWorkflow::Sync(const std::vector<std::string>& PathsInUse
 		}
 	}
 
+	// The update can replace files and still fail, for example if git is stopped partway or its answer is lost. The
+	// editor must hear about those files, or it could save the old versions it has loaded over the new ones.
+	auto GetHead = [this]() { return Trim(Repository->RunGit({ "rev-parse", "-q", "--verify", "HEAD" }).StdOutString()); };
+	const std::string HeadBefore = GetHead();
+	auto ReportReplacedFiles = [&]()
+	{
+		if (!Settings.AfterIncomingUpdate)
+		{
+			return;
+		}
+		FGitStatusSnapshot Status;
+		std::string StatusError;
+		std::vector<std::string> Replaced;
+		if (GetHead() != HeadBefore || !Repository->GetStatus(Status, StatusError))
+		{
+			Replaced = IncomingList; // all of them, or unknown
+		}
+		else
+		{
+			// None of them had local changes before, so one that differs from HEAD now was replaced.
+			FGitPathSet Changed;
+			for (const FGitStatusEntry& Entry : Status.Entries)
+			{
+				Changed.insert(Entry.Path);
+				if (!Entry.OriginalPath.empty())
+				{
+					Changed.insert(Entry.OriginalPath);
+				}
+			}
+			for (const std::string& Path : IncomingList)
+			{
+				if (Changed.count(Path))
+				{
+					Replaced.push_back(Path);
+				}
+			}
+		}
+		if (!Replaced.empty())
+		{
+			Settings.AfterIncomingUpdate(Replaced);
+		}
+	};
+
 	// Fast-forward when we have no local commits. Otherwise merge: unlike a rebase, it only writes the incoming
 	// files, and git aborts it cleanly on a conflict. (bTrackedChanges is noted for the message only.)
 	const bool bFastForward = Ahead == 0;
@@ -933,6 +976,7 @@ FGitWorkflowResult FGitWorkflow::Sync(const std::vector<std::string>& PathsInUse
 		// git merge refuses when anything at all is staged, and the editor stages every new asset.
 		if (!MergeUpstreamKeepingStaged(Out.BlockingPaths, Out.Error))
 		{
+			ReportReplacedFiles();
 			return Out;
 		}
 	}
@@ -957,6 +1001,7 @@ FGitWorkflowResult FGitWorkflow::Sync(const std::vector<std::string>& PathsInUse
 		{
 			Out.Error = "updating failed (" + Updated.Describe() + ")" + WorkflowPassphraseHint(Updated);
 		}
+		ReportReplacedFiles();
 		return Out;
 	}
 	Out.Messages.push_back(bFastForward
@@ -976,6 +1021,7 @@ FGitWorkflowResult FGitWorkflow::Sync(const std::vector<std::string>& PathsInUse
 	if (!WorkflowGetLfsPaths(*Repository, Existing, LfsPaths, Error))
 	{
 		Out.Error = "updated, but could not check LFS files: " + Error;
+		ReportReplacedFiles();
 		return Out;
 	}
 	auto FindPointers = [this, &LfsPaths]()
