@@ -1,5 +1,6 @@
 #include "GitUnrealMenus.h"
 
+#include "Editor.h"
 #include "FileHelpers.h"
 #include "ISourceControlModule.h"
 #include "ISourceControlProvider.h"
@@ -24,7 +25,7 @@ namespace GitUnrealMenusPrivate
 		return Module.IsEnabled() && Module.GetProvider().GetName() == FName("Git-Unreal");
 	}
 
-	void MenusAddSubmitContent(FToolMenuSection& Section)
+	void MenusAddContentEntries(FToolMenuSection& Section)
 	{
 		if (!MenusIsActiveProvider())
 		{
@@ -37,6 +38,14 @@ namespace GitUnrealMenusPrivate
 			FUIAction(
 				FExecuteAction::CreateLambda([]() { FSourceControlWindows::ChoosePackagesToCheckIn(); }),
 				FCanExecuteAction::CreateLambda([]() { return FSourceControlWindows::CanChoosePackagesToCheckIn(); })));
+		// The editor has this command but no menu lists it (5.7). Enabled even when we seem up to date: that may be old news.
+		Section.AddMenuEntry("GitUnrealSyncContent",
+			LOCTEXT("SyncContent", "Sync Content"),
+			LOCTEXT("SyncContentTooltip", "Offers to save, then downloads the latest version of the whole branch."),
+			FSlateIcon(FRevisionControlStyleManager::GetStyleSetName(), "RevisionControl.Actions.Sync"),
+			FUIAction(
+				FExecuteAction::CreateLambda([]() { FSourceControlWindows::SyncLatest(); }),
+				FCanExecuteAction::CreateLambda([]() { return ISourceControlModule::Get().GetProvider().IsAvailable() && !GEditor->IsPlaySessionInProgress(); })));
 	}
 
 	void MenusSubmitFiles(const TArray<FString>& Selected)
@@ -139,10 +148,10 @@ void GitUnrealMenus::Register()
 
 	// Next to View Changes, where the editor's own Submit Content entry would be.
 	Menus->ExtendMenu("MainFrame.MainMenu.Tools")->FindOrAddSection("Source Control")
-		.AddDynamicEntry("GitUnrealSubmitContentEntry", FNewToolMenuSectionDelegate::CreateStatic(&MenusAddSubmitContent))
+		.AddDynamicEntry("GitUnrealContentEntries", FNewToolMenuSectionDelegate::CreateStatic(&MenusAddContentEntries))
 		.InsertPosition = FToolMenuInsert("ChangelistsTab", EToolMenuInsertType::After);
 	Menus->ExtendMenu("StatusBar.ToolBar.SourceControl")->FindOrAddSection("SourceControlActions")
-		.AddDynamicEntry("GitUnrealSubmitContentEntry", FNewToolMenuSectionDelegate::CreateStatic(&MenusAddSubmitContent))
+		.AddDynamicEntry("GitUnrealContentEntries", FNewToolMenuSectionDelegate::CreateStatic(&MenusAddContentEntries))
 		.InsertPosition = FToolMenuInsert("ViewChangelists", EToolMenuInsertType::After);
 	Menus->ExtendMenu("SourceControl.ChangelistContextMenu")->FindOrAddSection("Source Control")
 		.AddDynamicEntry("GitUnrealSubmitSelectedEntry", FNewToolMenuSectionDelegate::CreateStatic(&MenusAddSubmitSelected));

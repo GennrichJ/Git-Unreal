@@ -450,9 +450,32 @@ GITUNREAL_TEST(FWorkflowSyncTest, "GitUnreal.Commit.Workflow.Sync")
 	TestEqual("my edit untouched", Read(Me, "Shared.txt"), std::string("shared, my work"));
 	TestFalse("nothing stashed", Me.Repository->RunGit({ "rev-parse", "-q", "--verify", "refs/stash" }).Succeeded());
 
+	// The editor's hook may ask the user something: not when the sync will be refused anyway, and what changes
+	// while the question is open still counts.
+	int Asked = 0;
+	bool bEditWhileAsked = false;
+	FGitWorkflowSettings Asking;
+	Asking.BeforeIncomingUpdate = [&](const std::vector<std::string>&, std::vector<std::string>&, std::string&)
+	{
+		++Asked;
+		if (bEditWhileAsked)
+		{
+			Me.WriteFile("Shared.txt", "edited while asked");
+		}
+		return true;
+	};
+	FGitWorkflow AskingWorkflow(Me.Repository, nullptr, Asking);
+	Result = AskingWorkflow.Sync({});
+	TestTrue("refused without asking", !Result.bSucceeded && Asked == 0 && Has(Result.BlockingPaths, "Shared.txt"));
+
 	// Clear those; a file "open in the editor" still blocks, whatever its case.
 	Me.WriteFile("Shared.txt", "shared v1");
 	RemoveFile(JoinPath(Me.Root, "Collide.txt"));
+	bEditWhileAsked = true;
+	Result = AskingWorkflow.Sync({});
+	TestTrue("asked, then refused for the new edit", !Result.bSucceeded && Asked == 1 && Has(Result.BlockingPaths, "Shared.txt"));
+	TestEqual("that edit untouched", Read(Me, "Shared.txt"), std::string("edited while asked"));
+	Me.WriteFile("Shared.txt", "shared v1");
 	Result = F.Workflow->Sync({ "fromteammate.TXT" });
 	TestFalse("file in use blocks", Result.bSucceeded);
 	TestTrue("in-use file named", Has(Result.BlockingPaths, "FromTeammate.txt"));

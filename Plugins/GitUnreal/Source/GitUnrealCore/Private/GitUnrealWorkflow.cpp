@@ -858,8 +858,56 @@ FGitWorkflowResult FGitWorkflow::Sync(const std::vector<std::string>& PathsInUse
 	}
 	const std::vector<std::string> IncomingList = WorkflowToVector(Incoming);
 
-	// Let the editor release loaded files and name the ones with unsaved changes.
+	// Refuse before touching anything if an incoming file has local work in it.
 	std::vector<std::string> InUse = PathsInUse;
+	bool bTrackedChanges = false;
+	bool bStagedChanges = false;
+	auto CheckLocalWork = [&]()
+	{
+		FGitStatusSnapshot Status;
+		if (!Repository->GetStatus(Status, Out.Error))
+		{
+			return false;
+		}
+		FGitPathSet Protected; // case ignored: a case-only difference still blocks, which is the safe side
+		bTrackedChanges = false;
+		bStagedChanges = false;
+		for (const FGitStatusEntry& Entry : Status.Entries)
+		{
+			if (Entry.Kind == EGitStatusEntryKind::Ignored)
+			{
+				continue;
+			}
+			Protected.insert(Entry.Path);
+			if (!Entry.OriginalPath.empty())
+			{
+				Protected.insert(Entry.OriginalPath);
+			}
+			bTrackedChanges |= Entry.Kind != EGitStatusEntryKind::Untracked;
+			bStagedChanges |= Entry.IsStaged();
+		}
+		Protected.insert(InUse.begin(), InUse.end());
+		for (const std::string& Path : IncomingList)
+		{
+			if (Protected.count(Path))
+			{
+				Out.BlockingPaths.push_back(Path); // already sorted: Incoming is a sorted set
+			}
+		}
+		if (!Out.BlockingPaths.empty())
+		{
+			Out.Error = "these files changed on the server and also have local changes or are open in the editor; check them in, revert them or save and close them first: " + WorkflowJoin(Out.BlockingPaths);
+			return false;
+		}
+		return true;
+	};
+	if (!CheckLocalWork())
+	{
+		return Out;
+	}
+
+	// Let the editor release loaded files and name the ones with unsaved changes. It may ask the user something,
+	// which is why the check comes first, and again afterwards: files can change while the question is open.
 	if (Settings.BeforeIncomingUpdate)
 	{
 		std::vector<std::string> MoreInUse;
@@ -869,44 +917,10 @@ FGitWorkflowResult FGitWorkflow::Sync(const std::vector<std::string>& PathsInUse
 			return Out;
 		}
 		InUse.insert(InUse.end(), MoreInUse.begin(), MoreInUse.end());
-	}
-
-	// Refuse before touching anything if an incoming file has local work in it.
-	FGitStatusSnapshot Status;
-	if (!Repository->GetStatus(Status, Error))
-	{
-		Out.Error = Error;
-		return Out;
-	}
-	FGitPathSet Protected; // case ignored: a case-only difference still blocks, which is the safe side
-	bool bTrackedChanges = false;
-	bool bStagedChanges = false;
-	for (const FGitStatusEntry& Entry : Status.Entries)
-	{
-		if (Entry.Kind == EGitStatusEntryKind::Ignored)
+		if (!CheckLocalWork())
 		{
-			continue;
+			return Out;
 		}
-		Protected.insert(Entry.Path);
-		if (!Entry.OriginalPath.empty())
-		{
-			Protected.insert(Entry.OriginalPath);
-		}
-		bTrackedChanges |= Entry.Kind != EGitStatusEntryKind::Untracked;
-		bStagedChanges |= Entry.IsStaged();
-	}
-	Protected.insert(InUse.begin(), InUse.end());
-	for (const std::string& Path : IncomingList)
-	{
-		if (Protected.count(Path))
-		{
-			Out.BlockingPaths.push_back(Path); // already sorted: Incoming is a sorted set
-		}
-	}
-	if (!Out.BlockingPaths.empty())
-	{
-		Out.Error = "these files changed on the server and also have local changes or are open in the editor; check them in, revert them or save and close them first: " + WorkflowJoin(Out.BlockingPaths);
-		return Out;
 	}
 
 	// Fast-forward when we have no local commits. Otherwise merge: unlike a rebase, it only writes the incoming

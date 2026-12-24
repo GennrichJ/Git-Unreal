@@ -13,11 +13,17 @@
 #include "GitUnrealSettings.h"
 #include "GitUnrealConversions.h"
 #include "GitUnrealTestSupport.h"
+#include "AssetRegistry/IAssetRegistry.h"
 #include "Async/Async.h"
 #include "Containers/Ticker.h"
 #include "Curves/CurveFloat.h"
 #include "Engine/Blueprint.h"
 #include "Engine/BlueprintGeneratedClass.h"
+#include "Engine/Level.h"
+#include "Engine/TargetPoint.h"
+#include "Engine/World.h"
+#include "EngineUtils.h"
+#include "FileHelpers.h"
 #include "GameFramework/Actor.h"
 #include "HAL/FileManager.h"
 #include "HAL/PlatformFileManager.h"
@@ -31,6 +37,7 @@
 #include "Misc/PackageName.h"
 #include "SourceControlOperations.h"
 #include "SourceControlPreferences.h"
+#include "ToolMenus.h"
 #include "UObject/Package.h"
 #include "UObject/SavePackage.h"
 
@@ -82,6 +89,54 @@ namespace GitUnrealProviderTestsPrivate
 		FString Text;
 		FFileHelper::LoadFileToString(Text, *Path);
 		return Text;
+	}
+
+	/** Saving queues asset validation, which would run after the test, on assets that are gone. Off in this scope, in memory only. */
+	struct FProviderTestNoValidation
+	{
+		FProviderTestNoValidation()
+		{
+			if (UClass* Class = FindObject<UClass>(nullptr, TEXT("/Script/DataValidation.DataValidationSettings")))
+			{
+				Settings = Class->GetDefaultObject();
+				Property = FindFProperty<FBoolProperty>(Class, TEXT("bValidateOnSave"));
+			}
+			if (Property)
+			{
+				bPrevious = Property->GetPropertyValue_InContainer(Settings);
+				Property->SetPropertyValue_InContainer(Settings, false);
+			}
+		}
+		~FProviderTestNoValidation()
+		{
+			if (Property)
+			{
+				Property->SetPropertyValue_InContainer(Settings, bPrevious);
+			}
+		}
+		UObject* Settings = nullptr;
+		const FBoolProperty* Property = nullptr;
+		bool bPrevious = false;
+	};
+
+	bool ProviderTestSave(UPackage* Package, UObject* Asset, const FString& Filename)
+	{
+		FSavePackageArgs Args;
+		Args.TopLevelFlags = Asset ? RF_Public | RF_Standalone : RF_Standalone;
+		return UPackage::SavePackage(Package, Asset, *Filename, Args);
+	}
+
+	/** Lets go of a test's assets, so their files can be deleted. */
+	void ProviderTestRelease(const TArray<FString>& PackageNames)
+	{
+		for (const FString& Name : PackageNames)
+		{
+			if (UPackage* Package = FindPackage(nullptr, *Name))
+			{
+				ResetLoaders(Package);
+				ForEachObjectWithPackage(Package, [](UObject* Object) { Object->ClearFlags(RF_Standalone); return true; });
+			}
+		}
 	}
 
 	/** The files in the default changelist, relative to Root, as "a|b|c". "(failed)" if it can't be read. */
@@ -463,33 +518,18 @@ bool FGitUnrealProviderSyncRestartTest::RunTest(const FString& Parameters)
 		return false;
 	}
 	Temp.WriteFile("Content/Keep.txt", "keep");
+	Temp.WriteFile("Content/NotSynced.locktest", "lockable");
+	Temp.WriteFile(".gitattributes", "*.locktest lockable\n");
 	const FString Content = GitUnrealUe::ToUe(Temp.Root) / TEXT("Content/");
 	const FString Mount = TEXT("/GitUnrealSyncTest/");
 	FPackageName::RegisterMountPoint(Mount, Content);
 	ON_SCOPE_EXIT { FPackageName::UnRegisterMountPoint(Mount, Content); };
 
 	// Two saved, loaded assets: one that can be reloaded, and a Blueprint.
+	const FProviderTestNoValidation NoValidation;
 	auto Save = [this, &Content](UObject* Asset)
 	{
-		// Saving queues asset validation, which would run after the test, on assets that are gone. In memory only.
-		UClass* SettingsClass = FindObject<UClass>(nullptr, TEXT("/Script/DataValidation.DataValidationSettings"));
-		UObject* ValidationSettings = SettingsClass ? SettingsClass->GetDefaultObject() : nullptr;
-		const FBoolProperty* ValidateOnSave = SettingsClass ? FindFProperty<FBoolProperty>(SettingsClass, TEXT("bValidateOnSave")) : nullptr;
-		const bool bValidated = ValidateOnSave && ValidateOnSave->GetPropertyValue_InContainer(ValidationSettings);
-		if (ValidateOnSave)
-		{
-			ValidateOnSave->SetPropertyValue_InContainer(ValidationSettings, false);
-		}
-		ON_SCOPE_EXIT
-		{
-			if (ValidateOnSave)
-			{
-				ValidateOnSave->SetPropertyValue_InContainer(ValidationSettings, bValidated);
-			}
-		};
-		FSavePackageArgs Args;
-		Args.TopLevelFlags = RF_Public | RF_Standalone;
-		TestTrue(TEXT("save ") + Asset->GetName(), UPackage::SavePackage(Asset->GetPackage(), Asset, *(Content / Asset->GetName() + TEXT(".uasset")), Args));
+		TestTrue(TEXT("save ") + Asset->GetName(), ProviderTestSave(Asset->GetPackage(), Asset, Content / Asset->GetName() + TEXT(".uasset")));
 	};
 	UPackage* CurvePackage = CreatePackage(*(Mount + TEXT("Curve")));
 	Save(NewObject<UCurveFloat>(CurvePackage, TEXT("Curve"), RF_Public | RF_Standalone));
@@ -548,6 +588,8 @@ bool FGitUnrealProviderSyncRestartTest::RunTest(const FString& Parameters)
 	Provider.Tick();
 	TestEqual(TEXT("restarted once"), Restarts, 1);
 	TestTrue(TEXT("Blueprint not reloaded"), IsLoadedAs(WeakBlueprint, Mount + TEXT("BP_Sync")));
+	TArray<FString> Notified;
+	Provider.SetNotifyOverride([&](const FText& Message) { Notified.Add(Message.ToString()); });
 	AddExpectedError(TEXT("Restart the editor first"), EAutomationExpectedErrorFlags::Contains, 0);
 	for (const FSourceControlOperationRef& Operation : TArray<FSourceControlOperationRef>{ ISourceControlOperation::Create<FCheckOut>(), ISourceControlOperation::Create<FCheckIn>(), ISourceControlOperation::Create<FMarkForAdd>() })
 	{
@@ -555,15 +597,145 @@ bool FGitUnrealProviderSyncRestartTest::RunTest(const FString& Parameters)
 	}
 	TestTrue(TEXT("other files still work"), Provider.Execute(ISourceControlOperation::Create<FMarkForAdd>(), TArray<FString>{ Content / TEXT("Keep.txt") }) == ECommandResult::Succeeded);
 
+	// Why a checkout failed is shown, one frame later: the editor's own message comes first and gives no reason.
+	TestEqual(TEXT("not shown yet"), Notified.Num(), 0);
+	Provider.Tick();
+	TestTrue(TEXT("only the refused checkout is shown"), Notified.Num() == 1 && Notified[0].Contains(TEXT("Restart the editor first")));
+	Notified.Reset();
+	AddExpectedError(TEXT("no Git LFS lock server"), EAutomationExpectedErrorFlags::Contains, 0);
+	TestTrue(TEXT("checkout without a lock server fails"), Provider.Execute(ISourceControlOperation::Create<FCheckOut>(), TArray<FString>{ Content / TEXT("NotSynced.locktest") }) == ECommandResult::Failed);
+	Provider.Tick();
+	TestTrue(TEXT("and says why"), Notified.Num() == 1 && Notified[0].Contains(TEXT("no Git LFS lock server")));
+
 	Provider.Close();
-	for (const TCHAR* Name : { TEXT("Curve"), TEXT("BP_Sync") })
+	ProviderTestRelease({ Mount + TEXT("Curve"), Mount + TEXT("BP_Sync") });
+	return true;
+}
+
+// Actors saved as separate files: the open map is reloaded when a sync changes, adds or deletes one.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FGitUnrealProviderSyncMapTest, "GitUnreal.Provider.SyncMap",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FGitUnrealProviderSyncMapTest::RunTest(const FString& Parameters)
+{
+	using namespace GitUnrealProviderTestsPrivate;
+	GitUnrealTests::FTempRepo Temp;
+	if (!TestTrue(TEXT("temp repo"), Temp.IsValid()))
 	{
-		if (UPackage* Package = FindPackage(nullptr, *(Mount + Name)))
-		{
-			ResetLoaders(Package);
-			ForEachObjectWithPackage(Package, [](UObject* Object) { Object->ClearFlags(RF_Standalone); return true; });
-		}
+		return false;
 	}
+	Temp.WriteFile("Content/Keep.txt", "keep");
+	const FString Root = GitUnrealUe::ToUe(Temp.Root);
+	const FString Content = Root / TEXT("Content/");
+	const FString Mount = TEXT("/GitUnrealMapTest/");
+	const FString MapName = Mount + TEXT("Map");
+	FPackageName::RegisterMountPoint(Mount, Content);
+	ON_SCOPE_EXIT { FPackageName::UnRegisterMountPoint(Mount, Content); };
+	const FProviderTestNoValidation NoValidation;
+	IFileManager& Files = IFileManager::Get();
+
+	// A saved map with three actors, each in its own file.
+	UWorld* World = UEditorLoadingAndSavingUtils::NewBlankMap(false);
+	ON_SCOPE_EXIT { UEditorLoadingAndSavingUtils::NewBlankMap(false); }; // runs first: leave the map before it goes
+	World->PersistentLevel->ConvertAllActorsToPackaging(true);
+	TMap<FString, FString> ActorFiles;
+	TArray<AActor*> Spawned;
+	for (const TCHAR* Label : { TEXT("Changed"), TEXT("Added"), TEXT("Deleted") })
+	{
+		Spawned.Add(World->SpawnActor<ATargetPoint>());
+		Spawned.Last()->SetActorLabel(Label);
+	}
+	if (!TestTrue(TEXT("save map"), UEditorLoadingAndSavingUtils::SaveMap(World, MapName)))
+	{
+		return false;
+	}
+	for (AActor* Actor : Spawned)
+	{
+		const FString PackageName = Actor->GetPackage()->GetName();
+		if (!TestTrue(TEXT("actor has its own file: ") + PackageName, PackageName.StartsWith(ULevel::GetExternalActorsPath(MapName))))
+		{
+			return false;
+		}
+		ActorFiles.Add(Actor->GetActorLabel(), FPaths::ConvertRelativePathToFull(FPackageName::LongPackageNameToFilename(PackageName, TEXT(".uasset"))));
+	}
+
+	// The server's version: Changed moved, Added new, Deleted gone. Kept aside; the disk goes back to our version.
+	const FString Changed = ActorFiles[TEXT("Changed")], Added = ActorFiles[TEXT("Added")], Deleted = ActorFiles[TEXT("Deleted")];
+	const FString Aside = Root / TEXT("Aside/");
+	Files.Copy(*(Aside + TEXT("Changed1")), *Changed);
+	Spawned[0]->SetActorLocation(FVector(100.0, 0.0, 0.0));
+	TestTrue(TEXT("save the moved actor"), ProviderTestSave(Spawned[0]->GetPackage(), nullptr, Changed));
+	Files.Copy(*(Aside + TEXT("Changed2")), *Changed);
+	UEditorLoadingAndSavingUtils::NewBlankMap(false);
+	Files.Copy(*Changed, *(Aside + TEXT("Changed1")));
+	Files.Move(*(Aside + TEXT("Added")), *Added);
+	IAssetRegistry::GetChecked().ScanModifiedAssetFiles({ Changed, Added, Deleted }); // forget Added
+
+	auto FindActor = [](const TCHAR* Label) -> AActor*
+	{
+		for (TActorIterator<ATargetPoint> It(GEditor->GetEditorWorldContext().World()); It; ++It)
+		{
+			if (It->GetActorLabel() == Label)
+			{
+				return *It;
+			}
+		}
+		return nullptr;
+	};
+	World = UEditorLoadingAndSavingUtils::LoadMap(MapName);
+	if (!TestTrue(TEXT("our version loaded"), World && FindActor(TEXT("Changed")) && FindActor(TEXT("Deleted")) && !FindActor(TEXT("Added"))))
+	{
+		return false;
+	}
+	TestEqual(TEXT("not moved yet"), FindActor(TEXT("Changed"))->GetActorLocation().X, 0.0);
+
+	FGitUnrealProvider Provider;
+	Provider.SetRepositoryPathOverride(Root);
+	Provider.Init();
+	TestTrue(TEXT("connect"), Provider.Execute(ISourceControlOperation::Create<FConnect>()) == ECommandResult::Succeeded);
+	int32 Questions = 0;
+	Provider.SetRestartOverrides([&](const TArray<FString>&) { ++Questions; return false; }, [&]() { ++Questions; });
+	TArray<FString> Incoming;
+	for (const FString& File : { Changed, Added, Deleted })
+	{
+		Incoming.Add(File.RightChop(Root.Len() + 1));
+	}
+	TArray<FString> InUse;
+	FString Error;
+
+	// Unsaved changes in the map would be lost.
+	World->GetPackage()->SetDirtyFlag(true);
+	Provider.BeforeIncomingUpdate(Incoming, InUse, Error);
+	TestEqual(TEXT("unsaved map refuses"), InUse.Num(), Incoming.Num());
+	World->GetPackage()->SetDirtyFlag(false);
+	InUse.Reset();
+
+	const TWeakObjectPtr<UWorld> OldWorld = World;
+	TestTrue(TEXT("clean map: go ahead"), Provider.BeforeIncomingUpdate(Incoming, InUse, Error) && InUse.Num() == 0);
+	TestTrue(TEXT("files can be replaced"), Files.Copy(*Changed, *(Aside + TEXT("Changed2"))) == COPY_OK && Files.Copy(*Added, *(Aside + TEXT("Added"))) == COPY_OK && Files.Delete(*Deleted));
+	Provider.AfterIncomingUpdate(Incoming);
+	TestTrue(TEXT("not reloaded within the sync"), GEditor->GetEditorWorldContext().World() == World);
+	Provider.Tick();
+
+	UWorld* NewWorld = GEditor->GetEditorWorldContext().World();
+	TestEqual(TEXT("same map open"), NewWorld->GetPackage()->GetName(), MapName);
+	TestFalse(TEXT("old map gone"), OldWorld.IsValid());
+	const AActor* ChangedActor = FindActor(TEXT("Changed"));
+	TestTrue(TEXT("changed actor updated"), ChangedActor && ChangedActor->GetActorLocation().X == 100.0);
+	TestNotNull(TEXT("added actor appears"), FindActor(TEXT("Added")));
+	TestNull(TEXT("deleted actor gone"), FindActor(TEXT("Deleted")));
+	TestFalse(TEXT("map has no unsaved changes"), NewWorld->GetPackage()->IsDirty());
+	TestEqual(TEXT("no restart needed"), Questions, 0);
+
+	// An actor whose LFS content is missing would drop out of the map, so the map stays as it is.
+	const FString ChangedRelative = Changed.RightChop(Root.Len() + 1);
+	TestTrue(TEXT("go ahead again"), Provider.BeforeIncomingUpdate({ ChangedRelative }, InUse, Error) && InUse.Num() == 0);
+	Temp.WriteFile(GitUnrealUe::ToStd(ChangedRelative), "version https://git-lfs.github.com/spec/v1\noid sha256:" + std::string(64, 'a') + "\nsize 12345\n");
+	Provider.AfterIncomingUpdate({ ChangedRelative });
+	Provider.Tick();
+	TestTrue(TEXT("map not reloaded without its content"), GEditor->GetEditorWorldContext().World() == NewWorld && FindActor(TEXT("Changed")) == ChangedActor);
+	AddExpectedError(TEXT("Restart the editor first"), EAutomationExpectedErrorFlags::Contains, 0);
+	TestTrue(TEXT("and the actor can't be checked out"), Provider.Execute(ISourceControlOperation::Create<FCheckOut>(), TArray<FString>{ Changed }) == ECommandResult::Failed);
+	Provider.Close();
 	return true;
 }
 
@@ -600,6 +772,13 @@ bool FGitUnrealProviderRegisteredTest::RunTest(const FString& Parameters)
 	const FString ProjectFile = FPaths::ConvertRelativePathToFull(FPaths::GetProjectFilePath());
 	const FSourceControlStatePtr State = Provider.GetState(ProjectFile, EStateCacheUsage::ForceUpdate);
 	TestTrue(TEXT("project file is under revision control"), State.IsValid() && State->IsSourceControlled());
+
+	// The editor lists neither of these for us; the plugin does, in both menus.
+	for (const TCHAR* Name : { TEXT("MainFrame.MainMenu.Tools"), TEXT("StatusBar.ToolBar.SourceControl") })
+	{
+		UToolMenu* Menu = UToolMenus::Get()->GenerateMenu(Name, FToolMenuContext());
+		TestTrue(FString::Printf(TEXT("%s has Submit Content and Sync Content"), Name), Menu && Menu->ContainsEntry("GitUnrealSubmitContent") && Menu->ContainsEntry("GitUnrealSyncContent"));
+	}
 
 	Module.SetProvider(Previous);
 	return true;
@@ -822,6 +1001,116 @@ bool FGitUnrealProviderCommitTest::RunTest(const FString& Parameters)
 		}
 	}
 
+	Provider.Close();
+	return true;
+}
+
+// The crash this guards against: checking in a map while the server had newer versions of loaded Blueprints
+// synced them and reloaded them, which crashed the editor.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FGitUnrealProviderLoadedBlueprintCommitTest, "GitUnreal.Commit.Provider.LoadedBlueprint",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FGitUnrealProviderLoadedBlueprintCommitTest::RunTest(const FString& Parameters)
+{
+	using namespace GitUnrealProviderTestsPrivate;
+	if (!GitUnrealTests::AreCommitTestsAllowed())
+	{
+		AddWarning(TEXT("Skipped: this test creates commits. Run Tools/RunCommitTests.ps1 to run it."));
+		return true;
+	}
+	GitUnrealTests::FTempBareRepo Origin;
+	GitUnrealTests::FTempRepo Me;
+	GitUnrealTests::FMockLfsServer Server;
+	if (!TestTrue(TEXT("setup"), Origin.IsValid() && Me.IsValid() && Server.Start()))
+	{
+		return false;
+	}
+	const FString Content = GitUnrealUe::ToUe(Me.Root) / TEXT("Content/");
+	const FString Mount = TEXT("/GitUnrealBlueprintTest/");
+	const FString BlueprintName = Mount + TEXT("BP_Loaded");
+	const FString BlueprintFile = Content + TEXT("BP_Loaded.uasset");
+	const FString MapFile = Content + TEXT("Map.umap");
+	FPackageName::RegisterMountPoint(Mount, Content);
+	ON_SCOPE_EXIT { FPackageName::UnRegisterMountPoint(Mount, Content); };
+	const FProviderTestNoValidation NoValidation;
+
+	// An open map that uses a Blueprint.
+	UPackage* BlueprintPackage = CreatePackage(*BlueprintName);
+	UBlueprint* Blueprint = FKismetEditorUtilities::CreateBlueprint(AActor::StaticClass(), BlueprintPackage, TEXT("BP_Loaded"), BPTYPE_Normal, UBlueprint::StaticClass(), UBlueprintGeneratedClass::StaticClass());
+	TestTrue(TEXT("save Blueprint"), ProviderTestSave(BlueprintPackage, Blueprint, BlueprintFile));
+	UWorld* World = UEditorLoadingAndSavingUtils::NewBlankMap(false);
+	ON_SCOPE_EXIT
+	{
+		UEditorLoadingAndSavingUtils::NewBlankMap(false);
+		ProviderTestRelease({ BlueprintName });
+	};
+	AActor* Actor = World->SpawnActor<AActor>(Blueprint->GeneratedClass);
+	if (!TestTrue(TEXT("save map"), Actor && UEditorLoadingAndSavingUtils::SaveMap(World, Mount + TEXT("Map"))))
+	{
+		return false;
+	}
+
+	Me.WriteFile(".gitattributes", "*.uasset lockable -text\n*.umap lockable -text\n");
+	const bool bPushed = Me.Commit("initial") && Me.AddOrigin(Origin) && Me.PushToOrigin();
+	if (!TestTrue(FString::Printf(TEXT("initial push (%s)"), *GitUnrealUe::ToUe(Me.Error)), bPushed))
+	{
+		return false;
+	}
+	Me.Git({ "config", "lfs.url", Server.EndpointUrl() });
+	IPlatformFile& PlatformFile = FPlatformFileManager::Get().GetPlatformFile();
+	PlatformFile.SetReadOnly(*BlueprintFile, true);
+	PlatformFile.SetReadOnly(*MapFile, true);
+	GitUnrealTests::FTempRepo Teammate(Origin);
+	if (!TestTrue(FString::Printf(TEXT("teammate (%s)"), *GitUnrealUe::ToUe(Teammate.Error)), Teammate.IsValid()))
+	{
+		return false;
+	}
+	PlatformFile.SetReadOnly(*(GitUnrealUe::ToUe(Teammate.Root) / TEXT("Content/BP_Loaded.uasset")), false);
+	Teammate.WriteFile("Content/BP_Loaded.uasset", "newer Blueprint"); // never loaded here
+	if (!TestTrue(TEXT("teammate pushes the Blueprint"), Teammate.Commit("newer Blueprint") && Teammate.PushToOrigin()))
+	{
+		return false;
+	}
+
+	FGitUnrealProvider Provider;
+	Provider.SetRepositoryPathOverride(GitUnrealUe::ToUe(Me.Root));
+	Provider.Init();
+	TestTrue(TEXT("connect"), ProviderTestRun(Provider, ISourceControlOperation::Create<FConnect>()) == ECommandResult::Succeeded);
+	int32 Asked = 0, Restarts = 0;
+	bool bAnswer = false;
+	Provider.SetRestartOverrides([&](const TArray<FString>&) { ++Asked; return bAnswer; }, [&]() { ++Restarts; });
+	int32 Reloads = 0;
+	const FDelegateHandle Handle = FCoreUObjectDelegates::OnPackageReloaded.AddLambda([&](EPackageReloadPhase, FPackageReloadedEvent*) { ++Reloads; });
+	ON_SCOPE_EXIT { FCoreUObjectDelegates::OnPackageReloaded.Remove(Handle); };
+	const std::string OldBytes = Me.ReadFile("Content/BP_Loaded.uasset");
+	const UClass* OldClass = Blueprint->GeneratedClass;
+
+	// Check the map in while behind: nothing is synced, asked or reloaded.
+	TestTrue(TEXT("check out the map"), ProviderTestRun(Provider, ISourceControlOperation::Create<FCheckOut>(), TArray<FString>{ MapFile }) == ECommandResult::Succeeded);
+	Actor->SetActorLocation(FVector(100.0, 0.0, 0.0));
+	TestTrue(TEXT("save the change"), UEditorLoadingAndSavingUtils::SaveMap(World, Mount + TEXT("Map")));
+	const TSharedRef<FCheckIn> CheckIn = ISourceControlOperation::Create<FCheckIn>();
+	CheckIn->SetDescription(FText::FromString(TEXT("map")));
+	TestTrue(TEXT("check in the map"), ProviderTestRun(Provider, CheckIn, TArray<FString>{ MapFile }) == ECommandResult::Succeeded);
+	Provider.Tick(); // anything queued for a later frame
+	TestTrue(TEXT("Blueprint file untouched"), Me.ReadFile("Content/BP_Loaded.uasset") == OldBytes);
+	TestTrue(TEXT("nothing asked, reloaded or restarted"), Asked == 0 && Reloads == 0 && Restarts == 0);
+	TestTrue(TEXT("map still open, using the same class"), GEditor->GetEditorWorldContext().World() == World && Actor->GetClass() == OldClass);
+	FSourceControlStatePtr State = ProviderTestState(Provider, BlueprintFile, false);
+	TestTrue(TEXT("Blueprint shown as out of date"), State.IsValid() && !State->IsCurrent());
+	State = ProviderTestState(Provider, MapFile, false);
+	TestTrue(TEXT("map released"), State.IsValid() && !State->IsCheckedOut() && !State->IsModified());
+
+	// Sync, declining the restart, and then agreeing to it.
+	AddExpectedError(TEXT("cancelled; nothing was changed"), EAutomationExpectedErrorFlags::Contains, 0);
+	TestTrue(TEXT("declined sync fails"), ProviderTestRun(Provider, ISourceControlOperation::Create<FSync>()) == ECommandResult::Failed);
+	TestTrue(TEXT("asked, and nothing changed"), Asked == 1 && Me.ReadFile("Content/BP_Loaded.uasset") == OldBytes);
+	bAnswer = true;
+	TestTrue(TEXT("agreed sync succeeds"), ProviderTestRun(Provider, ISourceControlOperation::Create<FSync>()) == ECommandResult::Succeeded);
+	Provider.Tick();
+	TestTrue(TEXT("new Blueprint on disk"), Me.ReadFile("Content/BP_Loaded.uasset") == "newer Blueprint");
+	TestTrue(TEXT("restarted instead of reloading"), Restarts == 1 && Reloads == 0);
+	AddExpectedError(TEXT("Restart the editor first"), EAutomationExpectedErrorFlags::Contains, 0);
+	TestTrue(TEXT("no checkout until the restart"), ProviderTestRun(Provider, ISourceControlOperation::Create<FCheckOut>(), TArray<FString>{ BlueprintFile }) == ECommandResult::Failed);
 	Provider.Close();
 	return true;
 }

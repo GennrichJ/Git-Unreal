@@ -11,7 +11,8 @@
 class FGitRepository;
 
 /**
- * Called by Sync after the incoming files are known and before anything is written.
+ * Called by Sync after the incoming files are known and before anything is written, unless local changes already
+ * refuse the sync. It may ask the user something: local changes are checked again afterwards.
  * The editor uses it to release file handles of loaded assets about to change, and returns the files that
  * must not be overwritten (assets with unsaved changes) in OutInUse. Returning false cancels the sync.
  * Runs on the calling (worker) thread; marshal to the UI thread inside if needed.

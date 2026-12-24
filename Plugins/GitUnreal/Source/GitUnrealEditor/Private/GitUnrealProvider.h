@@ -109,6 +109,9 @@ public:
 		RestartOverride = MoveTemp(InRestart);
 	}
 
+	/** For tests: receives what would be shown as a notification. */
+	void SetNotifyOverride(TFunction<void(const FText&)> InNotify) { NotifyOverride = MoveTemp(InNotify); }
+
 private:
 	TSharedRef<FGitUnrealState, ESPMode::ThreadSafe> GetStateInternal(const FString& Filename);
 	TSharedPtr<IGitUnrealWorker, ESPMode::ThreadSafe> CreateWorker(const FName& OperationName);
@@ -138,6 +141,11 @@ private:
 	 */
 	bool ResolveChangelist(const FSourceControlOperationRef& InOperation, const FSourceControlChangelistPtr& InChangelist, TArray<FString>& InOutFiles, FText& OutError) const;
 
+	/**
+	 * Shows why a checkout failed. The editor's own message only names the assets, and it's modal, so this waits
+	 * for the next frame after it. Does nothing for other operations.
+	 */
+	void NotifyIfCheckOutFailed(const FSourceControlOperationRef& InOperation, const TArray<FText>& Reasons);
 	/** Asks whether to sync and restart the editor. False, with the reason, if not. Game thread. */
 	bool ConfirmRestart(const TArray<FString>& TypePackages, FString& OutError) const;
 	/** After a sync that needs a restart: remembers the old versions still loaded, and restarts. Game thread. */
@@ -191,4 +199,5 @@ private:
 	TSet<FString> StaleFiles;
 	TFunction<bool(const TArray<FString>&)> ConfirmRestartOverride;
 	TFunction<void()> RestartOverride;
+	TFunction<void(const FText&)> NotifyOverride;
 };

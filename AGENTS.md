@@ -69,6 +69,8 @@ The script builds and runs both the core and editor tests, then prints a summary
 - `-SkipCore` or `-SkipEditor` skips one half.
 - `-Filter GitUnreal` runs the whole suite instead of only the commit tests.
 
+To try Sync and Restart Editor by hand, a person runs `Tools/SyncTrial.ps1`. It sets up a throwaway project under `Saved/SyncTrial`, and commits there.
+
 Put any test that needs history (check-in, sync, revert) under `GitUnreal.Commit` and start it with `SkipUnlessCommitsAllowed`. If you change check-in, sync or revert, say that these tests still need to be run.
 
 In GitHub Actions the core half always runs, for every push, pull request and release, and a skipped test fails the job. The editor half needs Unreal, so only the script runs it.

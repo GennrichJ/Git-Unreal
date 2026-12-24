@@ -9,6 +9,7 @@
 #include "GitUnrealState.h"
 #include "GitUnrealWorkers.h"
 #include "GitUnrealWorkflow.h"
+#include "AssetRegistry/IAssetRegistry.h"
 #include "Dialog/SMessageDialog.h"
 #include "Editor.h"
 #include "Engine/Blueprint.h"
@@ -413,6 +414,7 @@ ECommandResult::Type FGitUnrealProvider::Execute(const FSourceControlOperationRe
 	if (!CheckNotStale(InOperation, Files, StaleError))
 	{
 		FMessageLog("SourceControl").Error(StaleError);
+		NotifyIfCheckOutFailed(InOperation, { StaleError });
 		InOperation->AddErrorMessge(StaleError);
 		InOperationCompleteDelegate.ExecuteIfBound(InOperation, ECommandResult::Failed);
 		return ECommandResult::Failed;
@@ -431,6 +433,27 @@ ECommandResult::Type FGitUnrealProvider::Execute(const FSourceControlOperationRe
 	}
 	Command->bAutoDelete = true;
 	return IssueCommand(*Command);
+}
+
+void FGitUnrealProvider::NotifyIfCheckOutFailed(const FSourceControlOperationRef& InOperation, const TArray<FText>& Reasons)
+{
+	if (InOperation->GetName() != "CheckOut" || Reasons.Num() == 0)
+	{
+		return;
+	}
+	const FText Message = Reasons.Num() == 1 ? Reasons[0]
+		: FText::Format(LOCTEXT("CheckOutFailedMore", "{0}\n({1} more in the message log)"), Reasons[0], FText::AsNumber(Reasons.Num() - 1));
+	RunOnGameThreadLater([this, Message]()
+	{
+		if (NotifyOverride)
+		{
+			NotifyOverride(Message);
+		}
+		else if (FSlateApplication::IsInitialized() && !FApp::IsUnattended() && !IsRunningCommandlet())
+		{
+			FMessageLog("SourceControl").Notify(Message, EMessageSeverity::Error, /*bForce*/ true);
+		}
+	});
 }
 
 TArray<FString> FGitUnrealProvider::GetInterestingFiles() const
@@ -547,6 +570,15 @@ void FGitUnrealProvider::Tick()
 		for (const FString& Message : Command.InfoMessages)
 		{
 			Log.Info(FText::FromString(Message));
+		}
+		if (!Command.bCommandSuccessful)
+		{
+			TArray<FText> Reasons;
+			for (const FString& Message : Command.ErrorMessages)
+			{
+				Reasons.Add(FText::FromString(Message));
+			}
+			NotifyIfCheckOutFailed(Command.Operation, Reasons);
 		}
 		Command.ReturnResults();
 		if (Command.bAutoDelete)
@@ -1047,7 +1079,7 @@ bool FGitUnrealProvider::CheckNotStale(const FSourceControlOperationRef& InOpera
 void FGitUnrealProvider::AfterIncomingUpdate(const TArray<FString>& UpdatedRelative)
 {
 	// Reload on a later frame, outside the editor's own sync flow, which is still running.
-	RunOnGameThreadLater([this, bRestart = bRestartAfterSync]()
+	RunOnGameThreadLater([this, UpdatedRelative, bRestart = bRestartAfterSync]()
 	{
 		using namespace GitUnrealProviderPrivate;
 		if (bRestart)
@@ -1058,6 +1090,45 @@ void FGitUnrealProvider::AfterIncomingUpdate(const TArray<FString>& UpdatedRelat
 		UWorld* World = GEditor ? GEditor->GetEditorWorldContext().World() : nullptr;
 		UPackage* WorldPackage = World ? World->GetPackage() : nullptr;
 		const bool bReloadWorld = WorldPackage && PackagesToReload.ContainsByPredicate([WorldPackage](const TPair<TWeakObjectPtr<UPackage>, FName>& Entry) { return Entry.Key.Get() == WorldPackage; });
+
+		// The map finds its actors through the asset registry, which hasn't noticed files the sync added or deleted.
+		TArray<FString> ExternalFiles;
+		bool bMissingActors = false;
+		if (bReloadWorld && Connection.IsValid())
+		{
+			for (const FString& Relative : UpdatedRelative)
+			{
+				const FString File = GitUnrealUe::ToUe(Connection->Repository->ToAbsolutePath(GitUnrealUe::ToStd(Relative)));
+				FString PackageName;
+				if (FPackageName::TryConvertFilenameToLongPackageName(File, PackageName) && ProviderIsExternalPackage(PackageName))
+				{
+					ExternalFiles.Add(File);
+					bMissingActors |= Connection->Workflow->IsLfsPointerFile(GitUnrealUe::ToStd(Relative));
+				}
+			}
+			if (bMissingActors)
+			{
+				// Reloading now would drop those actors from the map.
+				StaleFiles.Append(ExternalFiles);
+				FMessageLog("SourceControl").Warning(LOCTEXT("MapNotReloaded", "The open map still shows the version from before the sync, because the content of some of its actors hasn't been downloaded. Run git lfs pull, then restart the editor."));
+			}
+			else if (ExternalFiles.Num() > 0)
+			{
+				IAssetRegistry& AssetRegistry = IAssetRegistry::GetChecked();
+				AssetRegistry.ScanModifiedAssetFiles(ExternalFiles);
+				for (const FString& File : ExternalFiles)
+				{
+					// The scan keeps deleted actors that are still loaded, and the engine crashes loading a map
+					// with an actor that is listed but has no file.
+					FString PackageName;
+					UPackage* Package = !FPaths::FileExists(File) && FPackageName::TryConvertFilenameToLongPackageName(File, PackageName) ? FindPackage(nullptr, *PackageName) : nullptr;
+					if (Package)
+					{
+						AssetRegistry.PackageDeleted(Package);
+					}
+				}
+			}
+		}
 
 		TArray<UPackage*> ToReload;
 		TArray<TWeakObjectPtr<UPackage>> ToUnload; // weak: reloading collects garbage
@@ -1071,6 +1142,10 @@ void FGitUnrealProvider::AfterIncomingUpdate(const TArray<FString>& UpdatedRelat
 			if (bReloadWorld && ProviderIsExternalPackage(Package->GetName()))
 			{
 				continue; // comes and goes with the map
+			}
+			if (bMissingActors && Package == WorldPackage)
+			{
+				continue;
 			}
 			FString Filename;
 			if (FPackageName::DoesPackageExist(Package->GetName(), &Filename))

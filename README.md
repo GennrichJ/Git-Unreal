@@ -49,7 +49,7 @@ Locking works with both HTTPS and SSH remotes. With SSH, Git-Unreal signs in the
 |---|---|
 | **Check Out** | Locks the asset on the server. Refused if someone else holds the lock or the server has a newer version. |
 | **Check In** | Commits the files listed in the submit window, pushes, then releases your locks (unless you tick **Keep Files Checked Out**). If the push fails, the commit stays local and you keep the locks. The push includes any commits you made outside the editor and haven't pushed yet. |
-| **Sync** | Updates the whole branch, even if you selected only a few assets, and reloads any assets that changed. |
+| **Sync Content** | Updates the whole branch and reloads any assets that changed. If a Blueprint you have loaded changed, it offers to sync and restart the editor instead. In the **Tools** and revision control menus. |
 | **Revert** | Backs up your version to `Saved/GitUnreal/Backup/`, discards your changes and releases your locks. Backups are never deleted automatically, so clear out that folder now and then. |
 | **Revert Unchanged** | Releases your locks on files you checked out but didn't change. In **View Changes**. |
 
