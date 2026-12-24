@@ -505,8 +505,14 @@ void FGitUnrealProvider::OfferSyncLater()
 		Info.ButtonDetails.Add(FNotificationButtonInfo(
 			LOCTEXT("MergedSync", "Sync Content"),
 			LOCTEXT("MergedSyncTooltip", "Offers to save, then downloads the latest version of the whole branch."),
-			FSimpleDelegate::CreateLambda([Close, Shown]()
+			FSimpleDelegate::CreateLambda([this, Close, Shown]()
 			{
+				// As for the menu entry: a sync can end in restarting the editor, never during a play session.
+				if (GEditor->IsPlaySessionInProgress())
+				{
+					NotifyLater(LOCTEXT("MergedSyncPlaying", "Stop the play session before syncing: it can end in restarting the editor."));
+					return; // the offer stays, for afterwards
+				}
 				Close(*Shown);
 				if (FSourceControlWindows::CanSyncLatest())
 				{
