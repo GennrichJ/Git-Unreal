@@ -55,5 +55,7 @@ public:
 
 	std::atomic<bool> bExecuteProcessed { false };
 	bool bCommandSuccessful = false;
+	/** A check-in that succeeded, but was merged on the server because newer commits were there. */
+	bool bMergedOnServer = false;
 	bool bAutoDelete = true;
 };

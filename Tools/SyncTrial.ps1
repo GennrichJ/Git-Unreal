@@ -233,6 +233,14 @@ Check 2, cancelled restart (close the editor, then run this script again to star
   4. Right-click BP_Trial > Revision Control > Check Out. Unreal says it could not be checked out;
      after you close that message, a notification at the bottom right gives the reason, "Restart the editor first".
 
+Check 3, check in while behind (close the editor and run this script again first, and don't sync before step 3:
+after a sync there is nothing left to merge, and no notification):
+  1. Move the cube MoveMe, save, and check the map out when asked.
+  2. Revision Control > Submit Content, and submit. After the "Checked in" message, a second notification says
+     that the check-in was merged on the server, with the buttons Sync Content and Later.
+  3. Click Sync Content. It should ask to sync and restart the editor, because of BP_Trial. The restarted editor
+     should show the moved cube, and Initial Life Span 2.
+
 "@
 }
 Write-Host "Serving locks on port $Port. Keep this window open while you use the trial project; press Ctrl+C when done."

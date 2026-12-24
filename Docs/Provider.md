@@ -52,7 +52,7 @@ Covered by the `GitUnreal.Commit.Fault.*` tests (git killed, or the lock server 
 ## Pitfalls
 
 - **Sync covers the whole branch.** When you sync a few assets from the Content Browser, git still updates every file that changed on the server. The provider reloads any loaded asset whose file changed, and refuses the sync if one of them has unsaved changes. If the open map changed, or one of its sublevels, level instances or actors saved as separate files, the whole map is reloaded, so unsaved changes anywhere in it refuse the sync. If the LFS content of the map or of such an actor is missing, the map isn't reloaded, because the actor would drop out of it; the synced map and actors can't be checked out until you restart the editor. The same goes for any other loaded asset whose content is missing.
-- **A check-in while you're behind makes a merge commit** on the server, and leaves you behind. Sync when it suits you.
+- **A check-in while you're behind makes a merge commit** on the server, and leaves you behind, so every further check-in makes another one until you sync. A notification says so each time and offers **Sync Content**.
 - **A sync with local unpushed commits makes a merge commit.** You have those after a check-in whose push failed, or after committing outside the editor without pushing.
 - **A sync that can't download an LFS file** fails and names it. If that asset is loaded, the editor keeps showing the old version and a warning says so. Run `git lfs pull` and restart the editor before changing it.
 - **A renamed asset is two files:** the new one and the deleted one. Check in both.

@@ -8,6 +8,7 @@
 class FGitUnrealChangelistState;
 class FGitUnrealState;
 class FQueuedThreadPool;
+class SNotificationItem;
 class UPackage;
 
 /**
@@ -153,6 +154,9 @@ private:
 	/** Shows an error notification on the next frame. */
 	void NotifyLater(const FText& Message);
 
+	/** After a check-in that was merged on the server: says so on the next frame, and offers to sync. */
+	void OfferSyncLater();
+
 	/** A lighting or other editor build is running. The editor refuses to restart or change maps during one. */
 	bool IsEditorBuildRunning() const;
 	/** Packages a sync released, with the names they had then. */
@@ -213,4 +217,6 @@ private:
 	TFunction<void()> RestartOverride;
 	TFunction<void(const FText&)> NotifyOverride;
 	TFunction<bool()> BuildRunningOverride;
+	/** The last offer to sync, so that a new one replaces it. */
+	TWeakPtr<SNotificationItem> SyncOffer;
 };

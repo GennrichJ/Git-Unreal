@@ -1395,10 +1395,13 @@ bool FGitUnrealProviderLoadedBlueprintCommitTest::RunTest(const FString& Paramet
 	TestTrue(TEXT("check out the map"), ProviderTestRun(Provider, ISourceControlOperation::Create<FCheckOut>(), TArray<FString>{ MapFile }) == ECommandResult::Succeeded);
 	Actor->SetActorLocation(FVector(100.0, 0.0, 0.0));
 	TestTrue(TEXT("save the change"), UEditorLoadingAndSavingUtils::SaveMap(World, Mount + TEXT("Map")));
+	TArray<FString> Notified;
+	Provider.SetNotifyOverride([&](const FText& Message) { Notified.Add(Message.ToString()); });
 	const TSharedRef<FCheckIn> CheckIn = ISourceControlOperation::Create<FCheckIn>();
 	CheckIn->SetDescription(FText::FromString(TEXT("map")));
 	TestTrue(TEXT("check in the map"), ProviderTestRun(Provider, CheckIn, TArray<FString>{ MapFile }) == ECommandResult::Succeeded);
 	Provider.Tick(); // anything queued for a later frame
+	TestTrue(TEXT("told once that it was merged"), Notified.Num() == 1 && Notified[0].Contains(TEXT("until you sync")));
 	TestTrue(TEXT("Blueprint file untouched"), Me.ReadFile("Content/BP_Loaded.uasset") == OldBytes);
 	TestTrue(TEXT("nothing asked, reloaded or restarted"), Asked == 0 && Reloads == 0 && Restarts == 0);
 	TestTrue(TEXT("map still open, using the same class"), GEditor->GetEditorWorldContext().World() == World && Actor->GetClass() == OldClass);
@@ -1416,6 +1419,17 @@ bool FGitUnrealProviderLoadedBlueprintCommitTest::RunTest(const FString& Paramet
 	Provider.Tick();
 	TestTrue(TEXT("new Blueprint on disk"), Me.ReadFile("Content/BP_Loaded.uasset") == "newer Blueprint");
 	TestTrue(TEXT("restarted instead of reloading"), Restarts == 1 && Reloads == 0);
+
+	// No longer behind: an ordinary check-in says nothing.
+	Notified.Reset();
+	const FString NoteFile = GitUnrealUe::ToUe(Me.Root) / TEXT("Note.txt");
+	Me.WriteFile("Note.txt", "note");
+	TestTrue(TEXT("add a file"), ProviderTestRun(Provider, ISourceControlOperation::Create<FMarkForAdd>(), TArray<FString>{ NoteFile }) == ECommandResult::Succeeded);
+	const TSharedRef<FCheckIn> SecondCheckIn = ISourceControlOperation::Create<FCheckIn>();
+	SecondCheckIn->SetDescription(FText::FromString(TEXT("note")));
+	TestTrue(TEXT("check it in"), ProviderTestRun(Provider, SecondCheckIn, TArray<FString>{ NoteFile }) == ECommandResult::Succeeded);
+	Provider.Tick();
+	TestEqual(TEXT("nothing shown when up to date"), Notified.Num(), 0);
 	AddExpectedError(TEXT("Restart the editor first"), EAutomationExpectedErrorFlags::Contains, 0);
 	TestTrue(TEXT("no checkout until the restart"), ProviderTestRun(Provider, ISourceControlOperation::Create<FCheckOut>(), TArray<FString>{ BlueprintFile }) == ECommandResult::Failed);
 	Provider.Close();

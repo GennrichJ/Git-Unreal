@@ -240,6 +240,7 @@ bool FGitUnrealCheckInWorker::Execute(FGitUnrealCommand& Command)
 	const TSharedRef<FCheckIn> Operation = StaticCastSharedRef<FCheckIn>(Command.Operation);
 	const FGitWorkflowResult Result = Command.Connection->Workflow->CheckIn(Paths, ToStd(Operation->GetDescription().ToString()), Operation->GetKeepCheckedOut());
 	ReportWorkflowResult(Command, Result);
+	Command.bMergedOnServer = Result.bSucceeded && Result.bServerHasNewer;
 	if (Result.bSucceeded)
 	{
 		Operation->SetSuccessMessage(FText::Format(LOCTEXT("CheckedIn", "Checked in as {0}."), FText::FromString(ToUe(Result.CommitId.substr(0, 10)))));

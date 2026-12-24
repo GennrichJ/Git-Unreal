@@ -20,6 +20,7 @@
 #include "Engine/World.h"
 #include "ExternalPackageHelper.h"
 #include "Framework/Application/SlateApplication.h"
+#include "Framework/Notifications/NotificationManager.h"
 #include "HAL/Event.h"
 #include "HAL/FileManager.h"
 #include "HAL/PlatformProcess.h"
@@ -33,12 +34,14 @@
 #include "ScopedSourceControlProgress.h"
 #include "SourceControlHelpers.h"
 #include "SourceControlOperations.h"
+#include "SourceControlWindows.h"
 #include "StructUtils/UserDefinedStruct.h"
 #include "UObject/Linker.h"
 #include "UObject/Package.h"
 #include "UObject/UObjectGlobals.h"
 #include "UObject/UObjectHash.h"
 #include "UnrealEdMisc.h"
+#include "Widgets/Notifications/SNotificationList.h"
 #if SOURCE_CONTROL_WITH_SLATE
 #include "Widgets/SBoxPanel.h"
 #include "Widgets/Text/STextBlock.h"
@@ -473,6 +476,51 @@ void FGitUnrealProvider::NotifyLater(const FText& Message)
 	});
 }
 
+void FGitUnrealProvider::OfferSyncLater()
+{
+	RunOnGameThreadLater([this]()
+	{
+		const FText Message = LOCTEXT("MergedOnServer", "The server had newer commits, so your check-in was merged with them there. Every check-in adds another merge commit until you sync.");
+		if (NotifyOverride)
+		{
+			NotifyOverride(Message);
+			return;
+		}
+		if (!FSlateApplication::IsInitialized() || FApp::IsUnattended() || IsRunningCommandlet())
+		{
+			return;
+		}
+		auto Close = [](const TWeakPtr<SNotificationItem>& Weak)
+		{
+			if (const TSharedPtr<SNotificationItem> Item = Weak.Pin())
+			{
+				Item->SetExpireDuration(0.0f);
+				Item->ExpireAndFadeout();
+			}
+		};
+		Close(SyncOffer);
+		const TSharedRef<TWeakPtr<SNotificationItem>> Shown = MakeShared<TWeakPtr<SNotificationItem>>();
+		FNotificationInfo Info(Message);
+		Info.ExpireDuration = 15.0f;
+		Info.ButtonDetails.Add(FNotificationButtonInfo(
+			LOCTEXT("MergedSync", "Sync Content"),
+			LOCTEXT("MergedSyncTooltip", "Offers to save, then downloads the latest version of the whole branch."),
+			FSimpleDelegate::CreateLambda([Close, Shown]()
+			{
+				Close(*Shown);
+				if (FSourceControlWindows::CanSyncLatest())
+				{
+					FSourceControlWindows::SyncLatest();
+				}
+			}),
+			SNotificationItem::CS_None));
+		Info.ButtonDetails.Add(FNotificationButtonInfo(LOCTEXT("MergedLater", "Later"), FText::GetEmpty(),
+			FSimpleDelegate::CreateLambda([Close, Shown]() { Close(*Shown); }), SNotificationItem::CS_None));
+		SyncOffer = FSlateNotificationManager::Get().AddNotification(Info);
+		*Shown = SyncOffer;
+	});
+}
+
 TArray<FString> FGitUnrealProvider::GetInterestingFiles() const
 {
 	TArray<FString> Files;
@@ -596,6 +644,10 @@ void FGitUnrealProvider::Tick()
 				Reasons.Add(FText::FromString(Message));
 			}
 			NotifyIfCheckOutFailed(Command.Operation, Reasons);
+		}
+		if (Command.bMergedOnServer)
+		{
+			OfferSyncLater();
 		}
 		Command.ReturnResults();
 		if (Command.bAutoDelete)
