@@ -146,10 +146,13 @@ private:
 	 * for the next frame after it. Does nothing for other operations.
 	 */
 	void NotifyIfCheckOutFailed(const FSourceControlOperationRef& InOperation, const TArray<FText>& Reasons);
+	/** Packages a sync released, with the names they had then. */
+	using FReleasedPackages = TArray<TPair<TWeakObjectPtr<UPackage>, FName>>;
+
 	/** Asks whether to sync and restart the editor. False, with the reason, if not. Game thread. */
 	bool ConfirmRestart(const TArray<FString>& TypePackages, FString& OutError) const;
 	/** After a sync that needs a restart: remembers the old versions still loaded, and restarts. Game thread. */
-	void RestartAfterSync();
+	void RestartAfterSync(const FReleasedPackages& Released);
 	/** False, with the reason, if the operation would put an old version, still loaded since a sync, over the new one. */
 	bool CheckNotStale(const FSourceControlOperationRef& InOperation, const TArray<FString>& InFiles, FText& OutError) const;
 
@@ -191,8 +194,8 @@ private:
 	TArray<FGameThreadWork> GameThreadWork;
 	std::atomic<bool> bClosing { false };
 
-	/** Packages a sync released (to reload after it), by package name. Game thread. */
-	TArray<TPair<TWeakObjectPtr<UPackage>, FName>> PackagesToReload;
+	/** What the running sync released. Filled by BeforeIncomingUpdate; AfterIncomingUpdate takes it, to reload it later. */
+	FReleasedPackages PackagesToReload;
 	/** The user agreed to a restart after the running sync. Set by BeforeIncomingUpdate, read by AfterIncomingUpdate. */
 	bool bRestartAfterSync = false;
 	/** Files a sync replaced while the editor kept the old version loaded, until the editor restarts. Game thread. */

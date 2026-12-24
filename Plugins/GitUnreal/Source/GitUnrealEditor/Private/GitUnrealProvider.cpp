@@ -899,7 +899,9 @@ namespace GitUnrealProviderPrivate
 
 bool FGitUnrealProvider::BeforeIncomingUpdate(const TArray<FString>& IncomingRelative, TArray<FString>& OutInUse, FString& OutError)
 {
+	// Whatever is still here belongs to a sync that failed after this step: nothing was replaced, so nothing to reload.
 	bRestartAfterSync = false;
+	PackagesToReload.Reset();
 	const FGitUnrealConnectionPtr Current = Connection;
 	if (!Current.IsValid() || IncomingRelative.Num() == 0)
 	{
@@ -1027,10 +1029,10 @@ bool FGitUnrealProvider::ConfirmRestart(const TArray<FString>& TypePackages, FSt
 	return Dialog->ShowModal() == 0; // closing the window counts as Cancel
 }
 
-void FGitUnrealProvider::RestartAfterSync()
+void FGitUnrealProvider::RestartAfterSync(const FReleasedPackages& Released)
 {
 	bool bMissingContent = false;
-	for (const TPair<TWeakObjectPtr<UPackage>, FName>& Entry : PackagesToReload)
+	for (const TPair<TWeakObjectPtr<UPackage>, FName>& Entry : Released)
 	{
 		UPackage* Package = Entry.Key.Get();
 		FString Filename;
@@ -1043,7 +1045,6 @@ void FGitUnrealProvider::RestartAfterSync()
 		const std::string Relative = Connection.IsValid() ? Connection->Repository->ToRelativePath(GitUnrealUe::ToStd(Filename)) : std::string();
 		bMissingContent |= !Relative.empty() && Connection->Workflow->IsLfsPointerFile(Relative);
 	}
-	PackagesToReload.Reset();
 	if (bMissingContent)
 	{
 		FMessageLog("SourceControl").Warning(LOCTEXT("NotRestarted", "The editor wasn't restarted, because the content of some synced assets hasn't been downloaded. Run git lfs pull, then restart the editor. Until then it shows the old versions."));
@@ -1078,18 +1079,19 @@ bool FGitUnrealProvider::CheckNotStale(const FSourceControlOperationRef& InOpera
 
 void FGitUnrealProvider::AfterIncomingUpdate(const TArray<FString>& UpdatedRelative)
 {
-	// Reload on a later frame, outside the editor's own sync flow, which is still running.
-	RunOnGameThreadLater([this, UpdatedRelative, bRestart = bRestartAfterSync]()
+	// Reload on a later frame, outside the editor's own sync flow, which is still running. The next sync may start
+	// before that, so this one takes its list along.
+	RunOnGameThreadLater([this, UpdatedRelative, Released = MoveTemp(PackagesToReload), bRestart = bRestartAfterSync]()
 	{
 		using namespace GitUnrealProviderPrivate;
 		if (bRestart)
 		{
-			RestartAfterSync();
+			RestartAfterSync(Released);
 			return;
 		}
 		UWorld* World = GEditor ? GEditor->GetEditorWorldContext().World() : nullptr;
 		UPackage* WorldPackage = World ? World->GetPackage() : nullptr;
-		const bool bReloadWorld = WorldPackage && PackagesToReload.ContainsByPredicate([WorldPackage](const TPair<TWeakObjectPtr<UPackage>, FName>& Entry) { return Entry.Key.Get() == WorldPackage; });
+		const bool bReloadWorld = WorldPackage && Released.ContainsByPredicate([WorldPackage](const TPair<TWeakObjectPtr<UPackage>, FName>& Entry) { return Entry.Key.Get() == WorldPackage; });
 
 		// The map finds its actors through the asset registry, which hasn't noticed files the sync added or deleted.
 		TArray<FString> ExternalFiles;
@@ -1132,7 +1134,7 @@ void FGitUnrealProvider::AfterIncomingUpdate(const TArray<FString>& UpdatedRelat
 
 		TArray<UPackage*> ToReload;
 		TArray<TWeakObjectPtr<UPackage>> ToUnload; // weak: reloading collects garbage
-		for (const TPair<TWeakObjectPtr<UPackage>, FName>& Entry : PackagesToReload)
+		for (const TPair<TWeakObjectPtr<UPackage>, FName>& Entry : Released)
 		{
 			UPackage* Package = Entry.Key.Get();
 			if (!Package || Package->GetFName() != Entry.Value)
@@ -1164,7 +1166,6 @@ void FGitUnrealProvider::AfterIncomingUpdate(const TArray<FString>& UpdatedRelat
 				ToUnload.Add(Package);
 			}
 		}
-		PackagesToReload.Reset();
 		if (ToReload.Num() > 0)
 		{
 			UPackageTools::ReloadPackages(ToReload);

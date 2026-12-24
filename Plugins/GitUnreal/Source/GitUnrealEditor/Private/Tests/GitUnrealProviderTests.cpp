@@ -580,6 +580,27 @@ bool FGitUnrealProviderSyncRestartTest::RunTest(const FString& Parameters)
 	const FString BlueprintFile = Content / TEXT("BP_Sync.uasset");
 	TestTrue(TEXT("not stale after declining"), Provider.Execute(ISourceControlOperation::Create<FMarkForAdd>(), TArray<FString>{ BlueprintFile }) == ECommandResult::Succeeded);
 
+	// Agreed, but then the sync failed, so nothing follows. The next sync must not reload that Blueprint.
+	auto FindCurve = [&Mount]() { return FindPackage(nullptr, *(Mount + TEXT("Curve"))); };
+	bAnswer = true;
+	TestTrue(TEXT("agreed to a sync that fails"), Provider.BeforeIncomingUpdate(Incoming, InUse, Error));
+	TWeakObjectPtr<UPackage> OldCurve = FindCurve();
+	TestTrue(TEXT("next sync, curve only"), Provider.BeforeIncomingUpdate({ TEXT("Content/Curve.uasset") }, InUse, Error));
+	Provider.AfterIncomingUpdate({ TEXT("Content/Curve.uasset") });
+	Provider.Tick();
+	TestFalse(TEXT("curve reloaded"), IsLoadedAs(OldCurve, Mount + TEXT("Curve")));
+	TestTrue(TEXT("Blueprint of the failed sync not reloaded"), IsLoadedAs(WeakBlueprint, Mount + TEXT("BP_Sync")));
+	TestEqual(TEXT("and no restart"), Restarts, 0);
+
+	// A sync that starts before the last one's reload ran doesn't lose that reload.
+	bAnswer = false;
+	OldCurve = FindCurve();
+	TestTrue(TEXT("curve again"), Provider.BeforeIncomingUpdate({ TEXT("Content/Curve.uasset") }, InUse, Error));
+	Provider.AfterIncomingUpdate({ TEXT("Content/Curve.uasset") });
+	TestFalse(TEXT("next sync declined"), Provider.BeforeIncomingUpdate(Incoming, InUse, Error));
+	Provider.Tick();
+	TestFalse(TEXT("curve still reloaded"), IsLoadedAs(OldCurve, Mount + TEXT("Curve")));
+
 	// Agreeing restarts instead of reloading, and until then the old version can't go over the new one.
 	bAnswer = true;
 	TestTrue(TEXT("agreed"), Provider.BeforeIncomingUpdate(Incoming, InUse, Error));
