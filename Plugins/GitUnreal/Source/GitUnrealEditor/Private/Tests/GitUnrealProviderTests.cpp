@@ -637,6 +637,7 @@ bool FGitUnrealProviderSyncRestartTest::RunTest(const FString& Parameters)
 		Late.SetBuildRunningOverride([&]() { return bLateBuild; });
 		TestTrue(TEXT("agreed before the build"), Late.BeforeIncomingUpdate(Incoming, InUse, Error));
 		bLateBuild = true;
+		AddExpectedError(TEXT("couldn't restart"), EAutomationExpectedErrorFlags::Contains, 1); // in the message log too
 		Late.AfterIncomingUpdate(Incoming);
 		Late.Tick();
 		Late.Tick();
@@ -825,6 +826,7 @@ bool FGitUnrealProviderSyncMapTest::RunTest(const FString& Parameters)
 		bBuilding = false;
 		TestTrue(TEXT("no build: go ahead"), Building.BeforeIncomingUpdate({ ChangedRelative }, InUse, Error) && InUse.Num() == 0);
 		bBuilding = true; // started since
+		AddExpectedError(TEXT("couldn't be reloaded"), EAutomationExpectedErrorFlags::Contains, 1); // in the message log too
 		Building.AfterIncomingUpdate({ ChangedRelative });
 		Building.Tick();
 		Building.Tick();

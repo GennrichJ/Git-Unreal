@@ -1177,7 +1177,9 @@ void FGitUnrealProvider::RestartAfterSync(const FReleasedPackages& Released)
 	if (IsEditorBuildRunning())
 	{
 		// Started since the sync began. The editor would refuse to restart, without mentioning the sync.
-		NotifyLater(LOCTEXT("NotRestartedBuild", "The sync is done, but the editor couldn't restart because a lighting or other build is running. Restart it when the build is finished. Until then it shows the old versions of the synced Blueprints, and they can't be checked out."));
+		const FText Message = LOCTEXT("NotRestartedBuild", "The sync is done, but the editor couldn't restart because a lighting or other build is running. Restart it when the build is finished. Until then it shows the old versions of the synced Blueprints, and they can't be checked out.");
+		FMessageLog("SourceControl").Warning(Message); // the notification fades
+		NotifyLater(Message);
 		return;
 	}
 	if (RestartOverride)
@@ -1256,7 +1258,9 @@ void FGitUnrealProvider::AfterIncomingUpdate(const TArray<FString>& UpdatedRelat
 				// Started since the sync began. The editor can't close the map now.
 				bKeepMap = true;
 				StaleFiles.Append(LevelFiles);
-				NotifyLater(LOCTEXT("MapNotReloadedBuild", "The sync is done, but the open map couldn't be reloaded because a lighting or other build is running. Restart the editor when the build is finished. Until then the map shows the old version, and the synced files can't be checked out."));
+				const FText Message = LOCTEXT("MapNotReloadedBuild", "The sync is done, but the open map couldn't be reloaded because a lighting or other build is running. Restart the editor when the build is finished. Until then the map shows the old version, and the synced files can't be checked out.");
+				FMessageLog("SourceControl").Warning(Message); // the notification fades
+				NotifyLater(Message);
 			}
 			else if (bMissingMapContent)
 			{
