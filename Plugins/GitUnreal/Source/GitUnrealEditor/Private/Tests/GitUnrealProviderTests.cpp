@@ -20,8 +20,10 @@
 #include "Engine/Blueprint.h"
 #include "Engine/BlueprintGeneratedClass.h"
 #include "Engine/Level.h"
+#include "Engine/LevelStreamingAlwaysLoaded.h"
 #include "Engine/TargetPoint.h"
 #include "Engine/World.h"
+#include "EditorLevelUtils.h"
 #include "EngineUtils.h"
 #include "FileHelpers.h"
 #include "GameFramework/Actor.h"
@@ -31,6 +33,8 @@
 #include "ISourceControlModule.h"
 #include "ISourceControlState.h"
 #include "Kismet2/KismetEditorUtilities.h"
+#include "LevelInstance/LevelInstanceActor.h"
+#include "LevelInstance/LevelInstanceSubsystem.h"
 #include "Misc/AutomationTest.h"
 #include "Misc/DelayedAutoRegister.h"
 #include "Misc/FileHelper.h"
@@ -39,6 +43,7 @@
 #include "SourceControlPreferences.h"
 #include "ToolMenus.h"
 #include "UObject/Package.h"
+#include "UObject/PackageReload.h"
 #include "UObject/SavePackage.h"
 
 #include <algorithm>
@@ -794,6 +799,188 @@ bool FGitUnrealProviderSyncMapTest::RunTest(const FString& Parameters)
 		TestTrue(TEXT("refused until the restart: ") + File, Second.Execute(ISourceControlOperation::Create<FMarkForAdd>(), TArray<FString>{ File }) == ECommandResult::Failed);
 	}
 	Second.Close();
+	return true;
+}
+
+// The open map also contains a sublevel and a level instance, whose actors are saved under their own maps' names.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FGitUnrealProviderSyncLevelsTest, "GitUnreal.Provider.SyncLevels",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FGitUnrealProviderSyncLevelsTest::RunTest(const FString& Parameters)
+{
+	using namespace GitUnrealProviderTestsPrivate;
+	GitUnrealTests::FTempRepo Temp;
+	if (!TestTrue(TEXT("temp repo"), Temp.IsValid()))
+	{
+		return false;
+	}
+	const FString Root = GitUnrealUe::ToUe(Temp.Root);
+	const FString Content = Root / TEXT("Content/");
+	const FString Mount = TEXT("/GitUnrealLevelsTest/");
+	IFileManager::Get().MakeDirectory(*Content, true);
+	FPackageName::RegisterMountPoint(Mount, Content);
+	ON_SCOPE_EXIT { FPackageName::UnRegisterMountPoint(Mount, Content); };
+	const FProviderTestNoValidation NoValidation;
+	ON_SCOPE_EXIT { UEditorLoadingAndSavingUtils::NewBlankMap(false); };
+
+	IFileManager& Files = IFileManager::Get();
+	const FString Aside = Root / TEXT("Aside/");
+
+	// A map with three actors, in our version (Changed at 0, Deleted) and the server's (Changed at 100, Added).
+	struct FMapFiles
+	{
+		FString Changed, Added, Deleted;
+	};
+	auto MakeMap = [&](const FString& Name) -> FMapFiles
+	{
+		UWorld* World = UEditorLoadingAndSavingUtils::NewBlankMap(false);
+		World->PersistentLevel->ConvertAllActorsToPackaging(true);
+		TArray<AActor*> Actors;
+		for (const TCHAR* Label : { TEXT("Changed"), TEXT("Added"), TEXT("Deleted") })
+		{
+			Actors.Add(World->SpawnActor<ATargetPoint>());
+			Actors.Last()->SetActorLabel(Name + Label);
+		}
+		TestTrue(TEXT("save map ") + Name, UEditorLoadingAndSavingUtils::SaveMap(World, Mount + Name));
+		auto FileOf = [](AActor* Actor) { return FPaths::ConvertRelativePathToFull(FPackageName::LongPackageNameToFilename(Actor->GetPackage()->GetName(), TEXT(".uasset"))); };
+		const FMapFiles Result = { FileOf(Actors[0]), FileOf(Actors[1]), FileOf(Actors[2]) };
+		Files.Copy(*(Aside + Name + TEXT("Changed1")), *Result.Changed);
+		Actors[0]->SetActorLocation(FVector(100.0, 0.0, 0.0));
+		TestTrue(TEXT("save the moved actor"), ProviderTestSave(Actors[0]->GetPackage(), nullptr, Result.Changed));
+		UEditorLoadingAndSavingUtils::NewBlankMap(false);
+		Files.Move(*(Aside + Name + TEXT("Changed2")), *Result.Changed);
+		Files.Copy(*Result.Changed, *(Aside + Name + TEXT("Changed1")));
+		Files.Move(*(Aside + Name + TEXT("Added")), *Result.Added);
+		IAssetRegistry::GetChecked().ScanModifiedAssetFiles({ Result.Changed, Result.Added, Result.Deleted });
+		return Result;
+	};
+	const FMapFiles Sub = MakeMap(TEXT("Sub")), Inst = MakeMap(TEXT("Inst")), Other = MakeMap(TEXT("Other"));
+
+	// The open map: Sub as a sublevel, Inst as a level instance.
+	UWorld* World = UEditorLoadingAndSavingUtils::NewBlankMap(false);
+	World->PersistentLevel->ConvertAllActorsToPackaging(true);
+	TestTrue(TEXT("level instance"), World->SpawnActor<ALevelInstance>()->SetWorldAsset(TSoftObjectPtr<UWorld>(FSoftObjectPath(Mount + TEXT("Inst.Inst")))));
+	TestNotNull(TEXT("sublevel"), UEditorLevelUtils::AddLevelToWorld(World, *(Mount + TEXT("Sub")), ULevelStreamingAlwaysLoaded::StaticClass()));
+	TestTrue(TEXT("save the open map"), UEditorLoadingAndSavingUtils::SaveMap(World, Mount + TEXT("Main")));
+	UEditorLoadingAndSavingUtils::NewBlankMap(false);
+	World = UEditorLoadingAndSavingUtils::LoadMap(Mount + TEXT("Main"));
+
+	auto LoadInstances = []() -> ALevelInstance* // the editor does this over the next frames
+	{
+		UWorld* Current = GEditor->GetEditorWorldContext().World();
+		ALevelInstance* Found = nullptr;
+		for (TActorIterator<ALevelInstance> It(Current); It; ++It)
+		{
+			Found = *It;
+			Current->GetSubsystem<ULevelInstanceSubsystem>()->BlockLoadLevelInstance(Found);
+		}
+		return Found;
+	};
+	auto FindActor = [](const FString& Label) -> AActor*
+	{
+		for (TActorIterator<ATargetPoint> It(GEditor->GetEditorWorldContext().World()); It; ++It)
+		{
+			if (It->GetActorLabel() == Label)
+			{
+				return *It;
+			}
+		}
+		return nullptr;
+	};
+	ALevelInstance* Instance = LoadInstances();
+	for (const TCHAR* Name : { TEXT("Sub"), TEXT("Inst") })
+	{
+		const AActor* Changed = FindActor(FString(Name) + TEXT("Changed"));
+		if (!TestTrue(FString(TEXT("our version loaded: ")) + Name, Changed && Changed->GetActorLocation().X == 0.0 && FindActor(FString(Name) + TEXT("Deleted")) && !FindActor(FString(Name) + TEXT("Added"))))
+		{
+			return false;
+		}
+	}
+
+	FGitUnrealProvider Provider;
+	Provider.SetRepositoryPathOverride(Root);
+	Provider.Init();
+	TestTrue(TEXT("connect"), Provider.Execute(ISourceControlOperation::Create<FConnect>()) == ECommandResult::Succeeded);
+	int32 Questions = 0, ReloadedActors = 0;
+	Provider.SetRestartOverrides([&](const TArray<FString>&) { ++Questions; return false; }, [&]() { ++Questions; });
+	const FDelegateHandle Handle = FCoreUObjectDelegates::OnPackageReloaded.AddLambda([&](EPackageReloadPhase Phase, FPackageReloadedEvent* Event)
+	{
+		ReloadedActors += Phase == EPackageReloadPhase::PrePackageFixup && Event->GetOldPackage() ? 1 : 0;
+	});
+	ON_SCOPE_EXIT { FCoreUObjectDelegates::OnPackageReloaded.Remove(Handle); };
+	auto Relative = [&Root](const TArray<FString>& Paths)
+	{
+		TArray<FString> Result;
+		for (const FString& Path : Paths)
+		{
+			Result.Add(Path.RightChop(Root.Len() + 1));
+		}
+		return Result;
+	};
+	const TArray<FString> Incoming = Relative({ Sub.Changed, Sub.Added, Sub.Deleted, Inst.Changed, Inst.Added, Inst.Deleted });
+	TArray<FString> InUse;
+	FString Error;
+
+	// Unsaved changes in the sublevel would be lost, whichever level the sync touches.
+	UPackage* SubPackage = FindActor(TEXT("SubChanged"))->GetPackage();
+	SubPackage->SetDirtyFlag(true);
+	Provider.BeforeIncomingUpdate(Relative({ Inst.Changed }), InUse, Error);
+	TestEqual(TEXT("unsaved sublevel refuses a level instance's actor"), InUse.Num(), 1);
+	InUse.Reset();
+	Provider.BeforeIncomingUpdate({ TEXT("Content/Main.umap") }, InUse, Error);
+	TestEqual(TEXT("and the open map's own file"), InUse.Num(), 1);
+	InUse.Reset();
+	SubPackage->SetDirtyFlag(false);
+
+	// Moving the level instance moves the actors in it. Once that is saved, nothing is unsaved.
+	Instance->SetActorLocation(FVector(0.0, 50.0, 0.0));
+	Instance->PostEditMove(true);
+	World->GetSubsystem<ULevelInstanceSubsystem>()->Tick();
+	UPackage* InstancePackage = Instance->GetPackage();
+	TestTrue(TEXT("save the level instance"), ProviderTestSave(InstancePackage, nullptr, FPackageName::LongPackageNameToFilename(InstancePackage->GetName(), TEXT(".uasset"))));
+
+	TestTrue(TEXT("clean: go ahead"), Provider.BeforeIncomingUpdate(Incoming, InUse, Error));
+	TestEqual(TEXT("nothing in use"), FString::Join(InUse, TEXT(", ")), FString());
+	for (const TPair<FString, FMapFiles>& Map : { TPair<FString, FMapFiles>(TEXT("Sub"), Sub), TPair<FString, FMapFiles>(TEXT("Inst"), Inst) })
+	{
+		TestTrue(TEXT("files can be replaced: ") + Map.Key, Files.Copy(*Map.Value.Changed, *(Aside + Map.Key + TEXT("Changed2"))) == COPY_OK
+			&& Files.Copy(*Map.Value.Added, *(Aside + Map.Key + TEXT("Added"))) == COPY_OK && Files.Delete(*Map.Value.Deleted));
+	}
+	const TWeakObjectPtr<UWorld> OldWorld = World;
+	Provider.AfterIncomingUpdate(Incoming);
+	Provider.Tick();
+	TestFalse(TEXT("map reloaded"), OldWorld.IsValid());
+	TestEqual(TEXT("no actor reloaded on its own"), ReloadedActors, 0);
+	TestEqual(TEXT("same map open"), GEditor->GetEditorWorldContext().World()->GetPackage()->GetName(), Mount + TEXT("Main"));
+	LoadInstances();
+	for (const TCHAR* Name : { TEXT("Sub"), TEXT("Inst") })
+	{
+		const AActor* Changed = FindActor(FString(Name) + TEXT("Changed"));
+		TestTrue(FString(TEXT("changed actor updated: ")) + Name, Changed && Changed->GetActorLocation().X == 100.0);
+		TestNotNull(FString(TEXT("added actor appears: ")) + Name, FindActor(FString(Name) + TEXT("Added")));
+		TestNull(FString(TEXT("deleted actor gone: ")) + Name, FindActor(FString(Name) + TEXT("Deleted")));
+	}
+	TestEqual(TEXT("no restart needed"), Questions, 0);
+
+	// The sublevel's own file counts too. Missing content in a map that isn't open doesn't stop the reload.
+	const TWeakObjectPtr<UWorld> SecondWorld = GEditor->GetEditorWorldContext().World();
+	const TArray<FString> Second = { TEXT("Content/Sub.umap"), Relative({ Other.Changed })[0] };
+	TestTrue(TEXT("go ahead with the sublevel file"), Provider.BeforeIncomingUpdate(Second, InUse, Error) && InUse.Num() == 0);
+	Temp.WriteFile(GitUnrealUe::ToStd(Second[1]), ProviderTestPointer);
+	Provider.AfterIncomingUpdate(Second);
+	Provider.Tick();
+	TestFalse(TEXT("map reloaded for its sublevel's file"), SecondWorld.IsValid());
+	TestEqual(TEXT("again nothing on its own"), ReloadedActors, 0);
+	LoadInstances();
+
+	// Missing content in a level instance does: the actor would drop out.
+	UWorld* ThirdWorld = GEditor->GetEditorWorldContext().World();
+	const TArray<FString> Third = Relative({ Inst.Changed });
+	TestTrue(TEXT("go ahead with the level instance"), Provider.BeforeIncomingUpdate(Third, InUse, Error) && InUse.Num() == 0);
+	Temp.WriteFile(GitUnrealUe::ToStd(Third[0]), ProviderTestPointer);
+	Provider.AfterIncomingUpdate(Third);
+	Provider.Tick();
+	TestTrue(TEXT("map not reloaded without its content"), GEditor->GetEditorWorldContext().World() == ThirdWorld && FindActor(TEXT("InstChanged")));
+	Provider.Close();
 	return true;
 }
 

@@ -14,6 +14,7 @@
 #include "Editor.h"
 #include "Engine/Blueprint.h"
 #include "Engine/Level.h"
+#include "Engine/LevelStreaming.h"
 #include "Engine/UserDefinedEnum.h"
 #include "Engine/World.h"
 #include "ExternalPackageHelper.h"
@@ -21,6 +22,7 @@
 #include "HAL/Event.h"
 #include "HAL/FileManager.h"
 #include "HAL/PlatformProcess.h"
+#include "LevelInstance/LevelInstanceSubsystem.h"
 #include "Logging/MessageLog.h"
 #include "Misc/App.h"
 #include "Misc/PackageName.h"
@@ -876,25 +878,62 @@ namespace GitUnrealProviderPrivate
 		return bFound;
 	}
 
-	/** The open map has unsaved changes, in the map itself or in one of its actors saved as separate files. */
-	bool ProviderIsWorldDirty(const UWorld& World)
+	/**
+	 * The levels of the open map: its own, sublevels and level instances. Their files are only reloaded together,
+	 * by closing and opening the map. A level instance is loaded under a generated name (/Temp/..., and its
+	 * actors too), so levels are known by the file they were loaded from.
+	 */
+	struct FProviderOpenLevels
 	{
-		if (World.GetPackage()->IsDirty())
+		explicit FProviderOpenLevels(const UWorld* World)
 		{
-			return true;
-		}
-		if (World.PersistentLevel)
-		{
-			for (const UPackage* Package : World.PersistentLevel->GetLoadedExternalObjectPackages())
+			TSet<const ULevel*> Levels;
+			if (World)
 			{
-				if (Package && Package->IsDirty())
+				Levels.Append(World->GetLevels());
+				for (const ULevelStreaming* Streaming : World->GetStreamingLevels())
 				{
-					return true;
+					Levels.Add(Streaming ? Streaming->GetLoadedLevel() : nullptr);
+				}
+			}
+			for (const ULevel* Level : Levels)
+			{
+				if (!Level)
+				{
+					continue;
+				}
+				const UPackage* Package = Level->GetPackage();
+				const FString LoadedFrom = Package->GetLoadedPath().GetPackageName();
+				const FString Name = LoadedFrom.IsEmpty() ? Package->GetName() : LoadedFrom;
+				Maps.Add({ Name, ULevel::GetExternalActorsPath(Name) + TEXT("/"), FExternalPackageHelper::GetExternalObjectsPath(Name) + TEXT("/") });
+				bUnsaved |= Package->IsDirty();
+				for (const UPackage* External : Level->GetLoadedExternalObjectPackages())
+				{
+					bUnsaved |= External && External->IsDirty();
 				}
 			}
 		}
-		return false;
-	}
+
+		/** The map file of the level this package is, or belongs to as a separately saved actor or object. Null if none. */
+		const FString* Find(const FString& PackageName) const
+		{
+			const FMap* Map = Maps.FindByPredicate([&PackageName](const FMap& Item)
+			{
+				return PackageName == Item.Name || PackageName.StartsWith(Item.Actors) || PackageName.StartsWith(Item.Objects);
+			});
+			return Map ? &Map->Name : nullptr;
+		}
+
+		/** Any of the levels, or of their separately saved actors, has unsaved changes. */
+		bool bUnsaved = false;
+
+	private:
+		struct FMap
+		{
+			FString Name, Actors, Objects;
+		};
+		TArray<FMap> Maps;
+	};
 }
 
 bool FGitUnrealProvider::BeforeIncomingUpdate(const TArray<FString>& IncomingRelative, TArray<FString>& OutInUse, FString& OutError)
@@ -920,11 +959,9 @@ bool FGitUnrealProvider::BeforeIncomingUpdate(const TArray<FString>& IncomingRel
 
 		// Actors saved as separate files can't be reloaded on their own: the open map is reloaded instead.
 		UWorld* World = GEditor ? GEditor->GetEditorWorldContext().World() : nullptr;
-		const FString WorldName = World ? World->GetPackage()->GetName() : FString();
-		const FString WorldActors = World ? ULevel::GetExternalActorsPath(WorldName) + TEXT("/") : FString();
-		const FString WorldObjects = World ? FExternalPackageHelper::GetExternalObjectsPath(WorldName) + TEXT("/") : FString();
-		const bool bWorldDirty = World && ProviderIsWorldDirty(*World);
+		const FProviderOpenLevels OpenLevels(World);
 		bool bReloadWorld = false;
+		TSet<FString> UpdatedMaps;
 
 		// Loaded packages keep their file open for lazy loading, and Windows won't let git replace an open
 		// file. Unsaved ones must not be overwritten at all. Clean ones are fully loaded, released, and
@@ -938,10 +975,11 @@ bool FGitUnrealProvider::BeforeIncomingUpdate(const TArray<FString>& IncomingRel
 			{
 				continue;
 			}
-			if (World && (PackageName.StartsWith(WorldActors) || PackageName.StartsWith(WorldObjects)))
+			if (const FString* Map = OpenLevels.Find(PackageName))
 			{
 				bReloadWorld = true;
-				if (bWorldDirty)
+				UpdatedMaps.Add(*Map);
+				if (OpenLevels.bUnsaved)
 				{
 					InUseAbsolute.Add(File); // reloading the map would lose its unsaved changes
 					continue;
@@ -984,10 +1022,19 @@ bool FGitUnrealProvider::BeforeIncomingUpdate(const TArray<FString>& IncomingRel
 		{
 			ToReset.AddUnique(World->GetPackage());
 		}
+		// While anything is loading, ResetLoaders first loads the package's file again. For a level instance that
+		// makes a second copy, under the file's own name, which would keep the file open.
+		FlushAsyncLoading();
 		for (UObject* Package : ToReset)
 		{
 			ResetLoaders(Package);
 			PackagesToReload.Emplace(CastChecked<UPackage>(Package), Package->GetFName());
+		}
+
+		// Level instances hold their files open under other names. They come back with the map.
+		for (const FString& Map : UpdatedMaps)
+		{
+			ULevelInstanceSubsystem::ResetLoadersForWorldAsset(Map);
 		}
 	});
 	if (!bRan)
@@ -1094,8 +1141,9 @@ void FGitUnrealProvider::AfterIncomingUpdate(const TArray<FString>& UpdatedRelat
 		const bool bReloadWorld = WorldPackage && Released.ContainsByPredicate([WorldPackage](const TPair<TWeakObjectPtr<UPackage>, FName>& Entry) { return Entry.Key.Get() == WorldPackage; });
 
 		// The map finds its actors through the asset registry, which hasn't noticed files the sync added or deleted.
+		const FProviderOpenLevels OpenLevels(bReloadWorld ? World : nullptr);
 		TArray<FString> ExternalFiles;
-		TArray<FString> MapFiles; // the map's own file, if it was updated
+		TArray<FString> LevelFiles; // of the open map's levels, their actors included
 		bool bMissingMapContent = false;
 		if (bReloadWorld && Connection.IsValid())
 		{
@@ -1107,18 +1155,22 @@ void FGitUnrealProvider::AfterIncomingUpdate(const TArray<FString>& UpdatedRelat
 				{
 					continue;
 				}
-				const bool bExternal = ProviderIsExternalPackage(PackageName);
-				if (bExternal || PackageName == WorldPackage->GetName())
+				const FString FullPath = FPaths::ConvertRelativePathToFull(File);
+				const bool bMissing = Connection->Workflow->IsLfsPointerFile(GitUnrealUe::ToStd(Relative));
+				if (OpenLevels.Find(PackageName))
 				{
-					(bExternal ? ExternalFiles : MapFiles).Add(FPaths::ConvertRelativePathToFull(File));
-					bMissingMapContent |= Connection->Workflow->IsLfsPointerFile(GitUnrealUe::ToStd(Relative));
+					LevelFiles.Add(FullPath);
+					bMissingMapContent |= bMissing;
+				}
+				if (ProviderIsExternalPackage(PackageName) && !bMissing)
+				{
+					ExternalFiles.Add(FullPath);
 				}
 			}
 			if (bMissingMapContent)
 			{
 				// Reloading now would drop those actors from the map, or fail to load the map at all.
-				StaleFiles.Append(ExternalFiles);
-				StaleFiles.Append(MapFiles);
+				StaleFiles.Append(LevelFiles);
 				FMessageLog("SourceControl").Warning(LOCTEXT("MapNotReloaded", "The open map still shows the version from before the sync, because the content of the map or some of its actors hasn't been downloaded. Run git lfs pull, then restart the editor."));
 			}
 			else if (ExternalFiles.Num() > 0)
@@ -1148,13 +1200,9 @@ void FGitUnrealProvider::AfterIncomingUpdate(const TArray<FString>& UpdatedRelat
 			{
 				continue; // gone, or already reloaded by the editor (old packages are renamed when replaced)
 			}
-			if (bReloadWorld && ProviderIsExternalPackage(Package->GetName()))
+			if (bReloadWorld && (Package == WorldPackage ? bMissingMapContent : ProviderIsExternalPackage(Package->GetName()) || OpenLevels.Find(Package->GetName())))
 			{
 				continue; // comes and goes with the map
-			}
-			if (bMissingMapContent && Package == WorldPackage)
-			{
-				continue;
 			}
 			FString Filename;
 			if (FPackageName::DoesPackageExist(Package->GetName(), &Filename))
