@@ -997,7 +997,17 @@ bool FGitUnrealProviderSyncLevelsTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("and shows it"), Notified.Num() == 1 && Notified[0].Contains(TEXT("open map has unsaved changes")));
 	TestFalse(TEXT("and the open map's own file"), Provider.BeforeIncomingUpdate({ TEXT("Content/Main.umap") }, InUse, Error));
 	TestTrue(TEXT("says why again"), Error.Contains(TEXT("open map has unsaved changes")) && InUse.Num() == 0);
+	Provider.Tick(); // shows that one too
 	Notified.Reset();
+
+	// An incoming file that is itself unsaved is a conflict: saving it wouldn't help, so it is named instead.
+	Error.Reset();
+	Provider.BeforeIncomingUpdate(Relative({ Inst.Changed, Sub.Changed }), InUse, Error);
+	TestEqual(TEXT("an unsaved incoming actor is named, and only that"), FString::Join(InUse, TEXT(", ")), Relative({ Sub.Changed })[0]);
+	TestFalse(TEXT("without the advice to save the map"), Error.Contains(TEXT("open map has unsaved changes")));
+	Provider.Tick();
+	TestEqual(TEXT("or a notification with it"), Notified.Num(), 0);
+	InUse.Reset();
 	SubPackage->SetDirtyFlag(false);
 
 	// Moving the level instance moves the actors in it. Once that is saved, nothing is unsaved.

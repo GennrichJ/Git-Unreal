@@ -511,7 +511,11 @@ void FGitUnrealProvider::OfferSyncLater()
 				if (GEditor->IsPlaySessionInProgress())
 				{
 					NotifyLater(LOCTEXT("MergedSyncPlaying", "Stop the play session before syncing: it can end in restarting the editor."));
-					return; // the offer stays, for afterwards
+					if (const TSharedPtr<SNotificationItem> Item = Shown->Pin())
+					{
+						Item->SetExpireDuration(TNumericLimits<float>::Max()); // the offer stays, for afterwards
+					}
+					return;
 				}
 				Close(*Shown);
 				if (FSourceControlWindows::CanSyncLatest())
@@ -1049,6 +1053,12 @@ bool FGitUnrealProvider::BeforeIncomingUpdate(const TArray<FString>& IncomingRel
 			{
 				continue;
 			}
+			UPackage* Package = FindPackage(nullptr, *PackageName);
+			if (Package && Package->IsDirty())
+			{
+				InUseAbsolute.Add(File); // before the map's own check, so that the file in conflict is named
+				continue;
+			}
 			if (const FString* Map = OpenLevels.Find(PackageName))
 			{
 				bReloadWorld = true;
@@ -1059,14 +1069,8 @@ bool FGitUnrealProvider::BeforeIncomingUpdate(const TArray<FString>& IncomingRel
 					continue;
 				}
 			}
-			UPackage* Package = FindPackage(nullptr, *PackageName);
 			if (!Package)
 			{
-				continue;
-			}
-			if (Package->IsDirty())
-			{
-				InUseAbsolute.Add(File);
 				continue;
 			}
 			if (!Package->IsFullyLoaded())
@@ -1085,7 +1089,7 @@ bool FGitUnrealProvider::BeforeIncomingUpdate(const TArray<FString>& IncomingRel
 		}
 		if (bMapUnsaved)
 		{
-			// The incoming files have no local changes of their own. Naming them wouldn't say what to save, so say it.
+			// The unsaved changes are elsewhere in the map, not in the incoming files. Naming those wouldn't say what to save, so say it.
 			const FText Reason = LOCTEXT("SyncMapUnsaved", "The open map has unsaved changes, and this sync needs to reload it. Save or discard them, then sync again. Nothing was changed.");
 			OutError = Reason.ToString();
 			NotifyLater(Reason); // the editor only says that the sync failed
