@@ -116,6 +116,9 @@ public:
 	/** For tests: whether a lighting or other editor build is running. */
 	void SetBuildRunningOverride(TFunction<bool()> InIsRunning) { BuildRunningOverride = MoveTemp(InIsRunning); }
 
+	/** For tests: whether a play session is in progress. */
+	void SetPlayingOverride(TFunction<bool()> InIsPlaying) { PlayingOverride = MoveTemp(InIsPlaying); }
+
 private:
 	TSharedRef<FGitUnrealState, ESPMode::ThreadSafe> GetStateInternal(const FString& Filename);
 	TSharedPtr<IGitUnrealWorker, ESPMode::ThreadSafe> CreateWorker(const FName& OperationName);
@@ -159,6 +162,9 @@ private:
 
 	/** A lighting or other editor build is running. The editor refuses to restart or change maps during one. */
 	bool IsEditorBuildRunning() const;
+
+	/** Playing or simulating in the editor, or about to. A restart or a map change would end the session. */
+	bool IsPlaying() const;
 	/** Packages a sync released, with the names they had then. */
 	using FReleasedPackages = TArray<TPair<TWeakObjectPtr<UPackage>, FName>>;
 
@@ -217,6 +223,7 @@ private:
 	TFunction<void()> RestartOverride;
 	TFunction<void(const FText&)> NotifyOverride;
 	TFunction<bool()> BuildRunningOverride;
+	TFunction<bool()> PlayingOverride;
 	/** The last offer to sync, so that a new one replaces it. */
 	TWeakPtr<SNotificationItem> SyncOffer;
 };

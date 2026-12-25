@@ -624,6 +624,41 @@ bool FGitUnrealProviderSyncRestartTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("and shows it"), Notified.Num() == 1 && Notified[0].Contains(TEXT("build is running")));
 	TestTrue(TEXT("a curve can still be synced"), Provider.BeforeIncomingUpdate({ TEXT("Content/Curve.uasset") }, InUse, Error));
 	Notified.Reset();
+
+	// The same during a play session, which a restart would end.
+	bBuilding = false;
+	bool bPlaying = true;
+	Provider.SetPlayingOverride([&]() { return bPlaying; });
+	Error.Reset();
+	TestFalse(TEXT("refused while playing"), Provider.BeforeIncomingUpdate(Incoming, InUse, Error));
+	TestTrue(TEXT("says to stop playing"), Error.Contains(TEXT("needs an editor restart. Stop playing")) && Error.Contains(TEXT("Nothing was changed")));
+	TestEqual(TEXT("without asking either"), Asked.Num(), AskedBefore);
+	Provider.Tick();
+	TestTrue(TEXT("and shows that"), Notified.Num() == 1 && Notified[0].Contains(TEXT("Stop playing")));
+	TestTrue(TEXT("a curve can be synced while playing"), Provider.BeforeIncomingUpdate({ TEXT("Content/Curve.uasset") }, InUse, Error));
+	Notified.Reset();
+	bPlaying = false;
+	{
+		// Started after the question.
+		FGitUnrealProvider Late;
+		Late.SetRepositoryPathOverride(GitUnrealUe::ToUe(Temp.Root));
+		Late.Init();
+		TestTrue(TEXT("connect for the late play session"), Late.Execute(ISourceControlOperation::Create<FConnect>()) == ECommandResult::Succeeded);
+		Late.SetRestartOverrides([](const TArray<FString>&) { return true; }, [&]() { ++Restarts; });
+		Late.SetNotifyOverride([&](const FText& Message) { Notified.Add(Message.ToString()); });
+		bool bLatePlay = false;
+		Late.SetPlayingOverride([&]() { return bLatePlay; });
+		TestTrue(TEXT("agreed before playing"), Late.BeforeIncomingUpdate(Incoming, InUse, Error));
+		bLatePlay = true;
+		AddExpectedError(TEXT("couldn't restart because a play session"), EAutomationExpectedErrorFlags::Contains, 1); // in the message log too
+		Late.AfterIncomingUpdate(Incoming);
+		Late.Tick();
+		Late.Tick();
+		TestEqual(TEXT("no restart while playing"), Restarts, 0);
+		TestTrue(TEXT("explained while playing"), Notified.Num() == 1 && Notified[0].Contains(TEXT("play session")));
+		Late.Close();
+	}
+	Notified.Reset();
 	{
 		// Started after the question: the sync is done, so all that's left is to explain. (Its own provider,
 		// because these files now count as stale.)
@@ -637,7 +672,7 @@ bool FGitUnrealProviderSyncRestartTest::RunTest(const FString& Parameters)
 		Late.SetBuildRunningOverride([&]() { return bLateBuild; });
 		TestTrue(TEXT("agreed before the build"), Late.BeforeIncomingUpdate(Incoming, InUse, Error));
 		bLateBuild = true;
-		AddExpectedError(TEXT("couldn't restart"), EAutomationExpectedErrorFlags::Contains, 1); // in the message log too
+		AddExpectedError(TEXT("couldn't restart because a lighting"), EAutomationExpectedErrorFlags::Contains, 1); // in the message log too
 		Late.AfterIncomingUpdate(Incoming);
 		Late.Tick();
 		Late.Tick();
@@ -827,13 +862,40 @@ bool FGitUnrealProviderSyncMapTest::RunTest(const FString& Parameters)
 		bBuilding = false;
 		TestTrue(TEXT("no build: go ahead"), Building.BeforeIncomingUpdate({ ChangedRelative }, InUse, Error) && InUse.Num() == 0);
 		bBuilding = true; // started since
-		AddExpectedError(TEXT("couldn't be reloaded"), EAutomationExpectedErrorFlags::Contains, 1); // in the message log too
+		AddExpectedError(TEXT("couldn't be reloaded because a lighting"), EAutomationExpectedErrorFlags::Contains, 1); // in the message log too
 		Building.AfterIncomingUpdate({ ChangedRelative });
 		Building.Tick();
 		Building.Tick();
 		TestTrue(TEXT("map not reloaded during the build"), GEditor->GetEditorWorldContext().World() == NewWorld);
 		TestTrue(TEXT("explained"), Notified.Num() == 2 && Notified[1].Contains(TEXT("couldn't be reloaded")));
 		Building.Close();
+	}
+
+	// Nor during a play session, which that would end.
+	{
+		FGitUnrealProvider Playing;
+		Playing.SetRepositoryPathOverride(Root);
+		Playing.Init();
+		TestTrue(TEXT("connect for the play session"), Playing.Execute(ISourceControlOperation::Create<FConnect>()) == ECommandResult::Succeeded);
+		TArray<FString> Notified;
+		Playing.SetNotifyOverride([&](const FText& Message) { Notified.Add(Message.ToString()); });
+		bool bPlaying = true;
+		Playing.SetPlayingOverride([&]() { return bPlaying; });
+		Error.Reset();
+		TestFalse(TEXT("refused while playing"), Playing.BeforeIncomingUpdate({ ChangedRelative }, InUse, Error));
+		TestTrue(TEXT("says to stop playing"), Error.Contains(TEXT("reload the open map. Stop playing")));
+		Playing.Tick();
+		TestEqual(TEXT("and shows that"), Notified.Num(), 1);
+		bPlaying = false;
+		TestTrue(TEXT("not playing: go ahead"), Playing.BeforeIncomingUpdate({ ChangedRelative }, InUse, Error) && InUse.Num() == 0);
+		bPlaying = true; // started since
+		AddExpectedError(TEXT("couldn't be reloaded because a play session"), EAutomationExpectedErrorFlags::Contains, 1); // in the message log too
+		Playing.AfterIncomingUpdate({ ChangedRelative });
+		Playing.Tick();
+		Playing.Tick();
+		TestTrue(TEXT("map not reloaded while playing"), GEditor->GetEditorWorldContext().World() == NewWorld);
+		TestTrue(TEXT("explained while playing"), Notified.Num() == 2 && Notified[1].Contains(TEXT("play session")));
+		Playing.Close();
 	}
 
 	// An actor whose LFS content is missing would drop out of the map, so the map stays as it is.

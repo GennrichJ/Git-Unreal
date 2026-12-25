@@ -461,6 +461,15 @@ bool FGitUnrealProvider::IsEditorBuildRunning() const
 	return (GEditor && GEditor->IsLightingBuildCurrentlyRunning()) || FEditorBuildUtils::IsBuildCurrentlyRunning();
 }
 
+bool FGitUnrealProvider::IsPlaying() const
+{
+	if (PlayingOverride)
+	{
+		return PlayingOverride();
+	}
+	return GEditor && GEditor->IsPlaySessionInProgress();
+}
+
 void FGitUnrealProvider::NotifyLater(const FText& Message)
 {
 	RunOnGameThreadLater([this, Message]()
@@ -508,7 +517,7 @@ void FGitUnrealProvider::OfferSyncLater()
 			FSimpleDelegate::CreateLambda([this, Close, Shown]()
 			{
 				// As for the menu entry: a sync can end in restarting the editor, never during a play session.
-				if (GEditor->IsPlaySessionInProgress())
+				if (IsPlaying())
 				{
 					NotifyLater(LOCTEXT("MergedSyncPlaying", "Stop the play session before syncing: it can end in restarting the editor."));
 					if (const TSharedPtr<SNotificationItem> Item = Shown->Pin())
@@ -1096,6 +1105,17 @@ bool FGitUnrealProvider::BeforeIncomingUpdate(const TArray<FString>& IncomingRel
 			bConfirmed = false;
 			return;
 		}
+		if ((TypePackages.Num() > 0 || bReloadWorld) && IsPlaying())
+		{
+			// The menu entry is disabled then, but the Content Browser's Sync isn't.
+			const FText Reason = TypePackages.Num() > 0
+				? LOCTEXT("SyncDuringPlayRestart", "A play session is in progress, and this sync needs an editor restart. Stop playing, then sync again. Nothing was changed.")
+				: LOCTEXT("SyncDuringPlayReload", "A play session is in progress, and this sync needs to reload the open map. Stop playing, then sync again. Nothing was changed.");
+			OutError = Reason.ToString();
+			NotifyLater(Reason); // the editor only says that the sync failed
+			bConfirmed = false;
+			return;
+		}
 		if ((TypePackages.Num() > 0 || bReloadWorld) && IsEditorBuildRunning())
 		{
 			const FText Reason = TypePackages.Num() > 0
@@ -1194,10 +1214,14 @@ void FGitUnrealProvider::RestartAfterSync(const FReleasedPackages& Released)
 		FMessageLog("SourceControl").Warning(LOCTEXT("NotRestarted", "The editor wasn't restarted, because the content of some synced assets hasn't been downloaded. Run git lfs pull, then restart the editor. Until then it shows the old versions."));
 		return;
 	}
-	if (IsEditorBuildRunning())
+	const bool bPlaying = IsPlaying();
+	if (bPlaying || IsEditorBuildRunning())
 	{
-		// Started since the sync began. The editor would refuse to restart, without mentioning the sync.
-		const FText Message = LOCTEXT("NotRestartedBuild", "The sync is done, but the editor couldn't restart because a lighting or other build is running. Restart it when the build is finished. Until then it shows the old versions of the synced Blueprints, and they can't be checked out.");
+		// Started since the sync began. A restart would end the play session. During a build the editor would refuse
+		// to restart, without mentioning the sync.
+		const FText Message = bPlaying
+			? LOCTEXT("NotRestartedPlaying", "The sync is done, but the editor couldn't restart because a play session is in progress. Restart it when you're done playing. Until then it shows the old versions of the synced Blueprints, and they can't be checked out.")
+			: LOCTEXT("NotRestartedBuild", "The sync is done, but the editor couldn't restart because a lighting or other build is running. Restart it when the build is finished. Until then it shows the old versions of the synced Blueprints, and they can't be checked out.");
 		FMessageLog("SourceControl").Warning(Message); // the notification fades
 		NotifyLater(Message);
 		return;
@@ -1273,12 +1297,15 @@ void FGitUnrealProvider::AfterIncomingUpdate(const TArray<FString>& UpdatedRelat
 					ExternalFiles.Add(FullPath);
 				}
 			}
-			if (!bMissingMapContent && IsEditorBuildRunning())
+			const bool bPlaying = IsPlaying();
+			if (!bMissingMapContent && (bPlaying || IsEditorBuildRunning()))
 			{
-				// Started since the sync began. The editor can't close the map now.
+				// Started since the sync began. The editor can't close the map during a build, and closing it would end a play session.
 				bKeepMap = true;
 				StaleFiles.Append(LevelFiles);
-				const FText Message = LOCTEXT("MapNotReloadedBuild", "The sync is done, but the open map couldn't be reloaded because a lighting or other build is running. Restart the editor when the build is finished. Until then the map shows the old version, and the synced files can't be checked out.");
+				const FText Message = bPlaying
+					? LOCTEXT("MapNotReloadedPlaying", "The sync is done, but the open map couldn't be reloaded because a play session is in progress. Restart the editor when you're done playing. Until then the map shows the old version, and the synced files can't be checked out.")
+					: LOCTEXT("MapNotReloadedBuild", "The sync is done, but the open map couldn't be reloaded because a lighting or other build is running. Restart the editor when the build is finished. Until then the map shows the old version, and the synced files can't be checked out.");
 				FMessageLog("SourceControl").Warning(Message); // the notification fades
 				NotifyLater(Message);
 			}
