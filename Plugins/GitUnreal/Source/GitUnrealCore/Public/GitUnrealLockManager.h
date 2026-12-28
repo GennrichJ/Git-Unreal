@@ -6,6 +6,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -109,6 +110,14 @@ public:
 	 */
 	void ApplyReadOnlyFlags(const std::vector<std::string>& RelativePaths) const;
 
+	/**
+	 * Makes every lockable file we hold a lock on writable again. git-lfs's hooks (post-merge, post-commit,
+	 * post-checkout) don't know our locks and make those files read-only, whoever ran git. NewFiles are files
+	 * added but not committed yet: they need no lock, and become writable too unless someone else has locked
+	 * the path. Never makes a file read-only. Does nothing while the cache holds another branch's locks.
+	 */
+	void RestoreWritable(const std::vector<std::string>& NewFiles = {}) const;
+
 	/** True once Refresh has succeeded for the current branch. A server may keep separate locks per branch. */
 	bool HasRefreshed() const;
 
@@ -123,17 +132,26 @@ private:
 	std::string CurrentRef() const;
 	/** Tells the client which ref to send, and returns it. */
 	std::string UpdateClientRef();
-	void RemoveCachedLock(const std::string& RelativePath);
+	/** Forgets a released lock, and remembers its id in ReleasedIds. */
+	void RemoveCachedLock(const std::string& RelativePath, const std::string& LockId);
 	void ApplyReadOnly(const std::vector<std::string>& RelativePaths, bool bReadOnly) const;
 
 	std::shared_ptr<const FGitRepository> Repository;
 	std::shared_ptr<FGitLfsLockClient> Client;
 
+	/**
+	 * Held while changing read-only flags. RestoreWritable can run while another thread unlocks: it checks the
+	 * lock under this mutex, so it can't undo the read-only flag Unlock sets after forgetting the lock. Taken
+	 * before Mutex, never after.
+	 */
+	mutable std::mutex FlagMutex;
 	mutable std::mutex Mutex;
 	/** Exact path (case-sensitive) -> lock. */
 	std::map<std::string, FGitLockState> Locks;
 	/** Lowercase path -> exact path, for case-insensitive lookups. */
 	std::map<std::string, std::string> LowercaseIndex;
+	/** Locks we released. A Refresh already under way then can still bring them back into the cache as ours. */
+	std::set<std::string> ReleasedIds;
 	bool bHasRefreshed = false;
 	/** The ref the cache was read for. */
 	std::string LocksRef;

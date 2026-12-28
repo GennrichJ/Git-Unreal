@@ -484,6 +484,11 @@ bool FGitUnrealProviderRevertUnchangedTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("check out"), ProviderTestRun(Provider, ISourceControlOperation::Create<FCheckOut>(), { Clean, Unsaved, Added }) == ECommandResult::Succeeded);
 	TestEqual(TEXT("three locks"), Server.LockCount(), 3);
 
+	// A pull outside the editor: git-lfs's hook makes a file we hold read-only. A status update repairs it.
+	FPlatformFileManager::Get().GetPlatformFile().SetReadOnly(*Clean, true);
+	TestTrue(TEXT("status"), ProviderTestRun(Provider, ISourceControlOperation::Create<FUpdateStatus>(), { Clean }) == ECommandResult::Succeeded);
+	TestFalse(TEXT("checked out, so writable"), FPlatformFileManager::Get().GetPlatformFile().IsReadOnly(*Clean));
+
 	// The editor holds a version of one of them that isn't saved. (Its extension keeps the asset registry from
 	// reading it, and complaining, when the folder is mounted.)
 	const FString MountRoot = TEXT("/GitUnrealTestMount/");

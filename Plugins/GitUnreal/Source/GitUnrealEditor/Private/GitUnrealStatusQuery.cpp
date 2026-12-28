@@ -346,6 +346,13 @@ bool GitUnrealQueryStates(FGitUnrealConnection& Connection, const FGitUnrealStat
 		return false;
 	}
 
+	// A pull, commit or branch switch outside the editor runs git-lfs's hooks, which make files we hold read-only.
+	// They would show as checked out and refuse to save. The branch is known by now, so these are its locks.
+	if (OutSummary.bLocksKnown && Connection.LockManager->HasRefreshed())
+	{
+		Connection.LockManager->RestoreWritable();
+	}
+
 	OutSummary.bValid = true;
 	OutSummary.Branch = ToUe(Repository->GetBranch());
 	OutSummary.HeadCommit = ToUe(Status.Branch.HeadCommit);

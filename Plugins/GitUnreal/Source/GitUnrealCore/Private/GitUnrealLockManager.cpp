@@ -78,9 +78,10 @@ void FGitLockManager::SetCachedLock(const FGitLfsLock& Entry, bool bOurs)
 	LowercaseIndex[ToLowerAscii(Entry.Path)] = Entry.Path;
 }
 
-void FGitLockManager::RemoveCachedLock(const std::string& RelativePath)
+void FGitLockManager::RemoveCachedLock(const std::string& RelativePath, const std::string& LockId)
 {
 	std::lock_guard<std::mutex> Lock(Mutex);
+	ReleasedIds.insert(LockId);
 	if (Locks.erase(RelativePath) > 0)
 	{
 		LowercaseIndex.erase(ToLowerAscii(RelativePath));
@@ -149,6 +150,7 @@ void FGitLockManager::ApplyReadOnly(const std::vector<std::string>& RelativePath
 		Log(ELogLevel::Warning, "Read-only flags not updated: " + Error);
 		return;
 	}
+	std::lock_guard<std::mutex> FlagLock(FlagMutex);
 	for (const std::string& Path : Lockable)
 	{
 		const std::string Absolute = Repository->ToAbsolutePath(Path);
@@ -175,6 +177,60 @@ void FGitLockManager::ApplyReadOnlyFlags(const std::vector<std::string>& Relativ
 	ApplyReadOnly(NotOurs, true);
 }
 
+void FGitLockManager::RestoreWritable(const std::vector<std::string>& NewFiles) const
+{
+	if (IsForOtherBranch())
+	{
+		return;
+	}
+	// Nearly always there is nothing to do, so look at the flags before starting git.
+	std::vector<std::string> Candidates;
+	auto AddIfReadOnly = [this, &Candidates](const std::string& Path)
+	{
+		if (IsReadOnly(Repository->ToAbsolutePath(Path)))
+		{
+			Candidates.push_back(Path);
+		}
+	};
+	for (const FGitLfsLock& Held : GetOurLocks())
+	{
+		AddIfReadOnly(Held.Path);
+	}
+	for (const std::string& Path : NewFiles)
+	{
+		AddIfReadOnly(Path);
+	}
+	if (Candidates.empty())
+	{
+		return;
+	}
+	FGitPathSet Lockable;
+	std::string Error;
+	if (!Repository->GetLockablePaths(Candidates, Lockable, Error))
+	{
+		Log(ELogLevel::Warning, "Read-only flags not updated: " + Error);
+		return;
+	}
+	const FGitPathSet New(NewFiles.begin(), NewFiles.end());
+
+	std::lock_guard<std::mutex> FlagLock(FlagMutex);
+	for (const std::string& Path : Lockable)
+	{
+		// The lock may have been released since the list was made.
+		const FGitLockState State = GetState(Path);
+		bool bMayEdit = !State.bLocked && New.count(Path) > 0;
+		if (State.bLocked && State.bOurs)
+		{
+			std::lock_guard<std::mutex> Lock(Mutex);
+			bMayEdit = ReleasedIds.count(State.Lock.Id) == 0;
+		}
+		if (bMayEdit && !SetReadOnly(Repository->ToAbsolutePath(Path), false))
+		{
+			Log(ELogLevel::Warning, "Could not make " + Path + " writable.");
+		}
+	}
+}
+
 std::vector<FGitLockOpResult> FGitLockManager::Lock(const std::vector<std::string>& RelativePaths)
 {
 	std::vector<FGitLockOpResult> Results(RelativePaths.size());
@@ -196,6 +252,7 @@ std::vector<FGitLockOpResult> FGitLockManager::Lock(const std::vector<std::strin
 		{
 			std::lock_guard<std::mutex> Lock(Mutex);
 			SetCachedLock(Reply.Lock, true);
+			ReleasedIds.erase(Reply.Lock.Id); // in case a server uses ids again
 			Result.Outcome = EGitLockOpOutcome::Succeeded;
 			NowOurs.push_back(Result.Path);
 			break;
@@ -285,7 +342,7 @@ std::vector<FGitLockOpResult> FGitLockManager::ReleaseJustTaken(const std::vecto
 		if (Replies[Index].Outcome == EGitLfsLockOutcome::Succeeded || Replies[Index].Outcome == EGitLfsLockOutcome::NotFound)
 		{
 			Result.Outcome = EGitLockOpOutcome::Succeeded;
-			RemoveCachedLock(Result.Path);
+			RemoveCachedLock(Result.Path, Ids[Index]);
 			Released.push_back(Result.Path);
 		}
 	}
@@ -435,7 +492,7 @@ std::vector<FGitLockOpResult> FGitLockManager::Unlock(const std::vector<std::str
 		{
 		case EGitLfsLockOutcome::Succeeded:
 		case EGitLfsLockOutcome::NotFound:
-			RemoveCachedLock(IdToLockPath[Index]);
+			RemoveCachedLock(IdToLockPath[Index], Ids[Index]);
 			Result.Outcome = Reply.Outcome == EGitLfsLockOutcome::Succeeded ? EGitLockOpOutcome::Succeeded : EGitLockOpOutcome::NotLocked;
 			if (!Modified.count(ToLowerAscii(Result.Path)))
 			{

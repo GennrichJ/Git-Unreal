@@ -412,6 +412,58 @@ GITUNREAL_TEST(FLockNoApiTest, "GitUnreal.Locks.NoLockingApi")
 	return true;
 }
 
+GITUNREAL_TEST(FLockRestoreWritableTest, "GitUnreal.Locks.RestoreWritable")
+{
+	GitUnrealTests::FTempRepo Temp;
+	GitUnrealTests::FMockLfsServer Server;
+	if (!TestTrue("temp repo (" + Temp.Error + ")", Temp.IsValid()) || !TestTrue("mock server", Server.Start()))
+	{
+		return false;
+	}
+	Temp.WriteFile(".gitattributes", "*.uasset lockable\n");
+	for (const char* File : { "Held.uasset", "Free.uasset", "New.uasset", "Theirs.uasset", "Notes.txt" })
+	{
+		Temp.WriteFile(File, "v1");
+	}
+	Temp.Git({ "add", "-A" });
+	Server.AddForeignLock("Theirs.uasset", "someone else");
+	auto ReadOnly = [&Temp](const char* File) { return IsReadOnly(JoinPath(Temp.Root, File)); };
+
+	FGitLockManager Manager(Temp.Repository, std::make_shared<FGitLfsLockClient>(MakeSettings(Server), nullptr));
+	std::string Error;
+	TestTrue("refresh", Manager.Refresh(Error));
+	TestTrue("lock", Manager.Lock({ "Held.uasset", "Notes.txt" })[0].Succeeded());
+	SetReadOnly(JoinPath(Temp.Root, "Notes.txt"), true);
+
+	// What git-lfs's hook does after every merge. It doesn't know the lock.
+	TestTrue("post-merge hook", Temp.Git({ "lfs", "post-merge", "0" }));
+	TestTrue("the hook made the held file read-only", ReadOnly("Held.uasset"));
+
+	Manager.RestoreWritable({ "New.uasset", "Theirs.uasset" });
+	TestFalse("held: writable", ReadOnly("Held.uasset"));
+	TestFalse("new: writable", ReadOnly("New.uasset"));
+	TestTrue("not locked: still read-only", ReadOnly("Free.uasset"));
+	TestTrue("locked by someone else: still read-only, even if new", ReadOnly("Theirs.uasset"));
+	TestTrue("not lockable: untouched", ReadOnly("Notes.txt"));
+
+	// Another branch's locks say nothing about this one.
+	SetReadOnly(JoinPath(Temp.Root, "Held.uasset"), true);
+	Temp.Git({ "symbolic-ref", "HEAD", "refs/heads/other" });
+	Temp.Repository->RefreshBranch(Error);
+	Manager.RestoreWritable();
+	TestTrue("other branch: left alone", ReadOnly("Held.uasset"));
+	TestTrue("refresh on the new branch", Manager.Refresh(Error));
+	Manager.RestoreWritable();
+	TestFalse("writable once the locks are known", ReadOnly("Held.uasset"));
+
+	// A released lock no longer counts.
+	TestTrue("unlock", Manager.Unlock({ "Held.uasset" }, true)[0].Succeeded());
+	SetReadOnly(JoinPath(Temp.Root, "Held.uasset"), true);
+	Manager.RestoreWritable();
+	TestTrue("released: stays read-only", ReadOnly("Held.uasset"));
+	return true;
+}
+
 GITUNREAL_TEST(FLockManagerTest, "GitUnreal.Locks.Manager")
 {
 	GitUnrealTests::FTempRepo Temp;

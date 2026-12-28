@@ -179,6 +179,87 @@ GITUNREAL_TEST(FWorkflowKeepCheckedOutTest, "GitUnreal.Commit.Workflow.KeepCheck
 	return true;
 }
 
+GITUNREAL_TEST(FWorkflowLfsHooksTest, "GitUnreal.Commit.Workflow.LfsHooks")
+{
+	if (SkipUnlessCommitsAllowed(*this))
+	{
+		return true;
+	}
+	FWorkflowFixture F;
+	if (!TestTrue(F.Error, F.Setup()))
+	{
+		return false;
+	}
+	GitUnrealTests::FTempRepo& Me = F.Me;
+	const std::string A = JoinPath(Me.Root, "Content/A.uasset");
+	const std::string B = JoinPath(Me.Root, "Content/B.uasset");
+	const std::string New = JoinPath(Me.Root, "Content/New.uasset");
+
+	// git-lfs's own hooks, as `git lfs install` sets them up. Each leaves a mark, to show that it ran.
+	const std::string Hooks = JoinPath(Me.Repository->GetGitDir(), "test-hooks");
+	for (const char* Hook : { "post-merge", "post-commit" })
+	{
+		TestTrue("write hook", WriteFileText(JoinPath(Hooks, Hook), std::string("#!/bin/sh\ngit lfs ") + Hook + " \"$@\" && echo ran > \"$(dirname \"$0\")/" + Hook + ".ran\"\n"));
+	}
+	Me.Git({ "config", "core.hooksPath", Hooks });
+	auto TestHookRan = [this, &Hooks](const std::string& Hook)
+	{
+		const std::string Mark = JoinPath(Hooks, Hook + ".ran");
+		TestTrue(Hook + " ran", FileExists(Mark));
+		RemoveFile(Mark);
+	};
+
+	// 1. A fast-forward sync that has nothing to do with the files we hold, or with the one we added.
+	FGitWorkflowResult Result = F.Workflow->CheckOut({ "Content/A.uasset" }, true);
+	TestTrue("check out A (" + Result.Error + ")", Result.bSucceeded);
+	Me.WriteFile("Content/New.uasset", "new asset");
+	Me.Git({ "add", "Content/New.uasset" });
+	if (!TestTrue(F.Error, F.TeammatePushes({ { "Shared.txt", "shared v2" } })))
+	{
+		return false;
+	}
+	Result = F.Workflow->Sync({});
+	TestTrue("sync (" + Result.Error + ")", Result.bSucceeded);
+	TestHookRan("post-merge");
+	TestFalse("sync: A still writable", IsReadOnly(A));
+	TestFalse("sync: the new file still writable", IsReadOnly(New));
+	TestTrue("sync: B, not checked out, still read-only", IsReadOnly(B));
+
+	// 2. A check-in whose push fails keeps the lock, so the file must stay writable.
+	Me.WriteFile("Content/A.uasset", "a v2");
+	FGitProcess::SetFaultHook([](const std::vector<std::string>& Arguments)
+	{
+		FGitProcessFault Fault;
+		Fault.KillAfterSeconds = std::find(Arguments.begin(), Arguments.end(), "push") != Arguments.end() ? 0.0 : -1.0;
+		return Fault;
+	});
+	Result = F.Workflow->CheckIn({ "Content/A.uasset" }, "A v2");
+	FGitProcess::SetFaultHook(nullptr);
+	TestFalse("push failed", Result.bSucceeded);
+	TestFalse("committed", Result.CommitId.empty());
+	TestHookRan("post-commit");
+	TestTrue("A still ours", F.Locks->GetState("Content/A.uasset").bOurs);
+	TestFalse("failed push: A still writable", IsReadOnly(A));
+
+	// 3. A sync that merges, with the new file staged.
+	if (!TestTrue(F.Error, F.TeammatePushes({ { "Shared.txt", "shared v3" } })))
+	{
+		return false;
+	}
+	Result = F.Workflow->Sync({});
+	TestTrue("merging sync (" + Result.Error + ")", Result.bSucceeded);
+	TestHookRan("post-merge");
+	TestFalse("merge: A still writable", IsReadOnly(A));
+	TestFalse("merge: the new file still writable", IsReadOnly(New));
+
+	// 4. The check-in that works releases the lock, and the file is read-only again.
+	Result = F.Workflow->CheckIn({ "Content/A.uasset" }, "retry");
+	TestTrue("check in (" + Result.Error + ")", Result.bSucceeded);
+	TestFalse("A released", F.Locks->GetState("Content/A.uasset").bLocked);
+	TestTrue("A read-only", IsReadOnly(A));
+	return true;
+}
+
 GITUNREAL_TEST(FWorkflowStalePushTest, "GitUnreal.Commit.Workflow.StalePush")
 {
 	if (SkipUnlessCommitsAllowed(*this))

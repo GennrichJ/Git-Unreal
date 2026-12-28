@@ -716,6 +716,12 @@ FGitWorkflowResult FGitWorkflow::CheckIn(const std::vector<std::string>& Relativ
 		// then updates the real index for these paths only.
 		const FGitProcessResult Committed = Repository->RunGitWithPaths({ "commit", "-q", "--only", "-F", MessageFile }, Targets, true);
 		RemoveFile(MessageFile);
+		if (LockManager)
+		{
+			// git-lfs's post-commit hook doesn't know our locks. Now, not after the push: that can fail, and the
+			// locks are then kept.
+			LockManager->RestoreWritable();
+		}
 		if (!Committed.Succeeded())
 		{
 			Out.Error = "git commit failed (" + Committed.Describe() + ")" + WorkflowPassphraseHint(Committed);
@@ -978,11 +984,36 @@ FGitWorkflowResult FGitWorkflow::Sync(const std::vector<std::string>& PathsInUse
 	// files, and git aborts it cleanly on a conflict. (bTrackedChanges is noted for the message only.)
 	const bool bFastForward = Ahead == 0;
 	const bool bKeepStaged = !bFastForward && bStagedChanges;
+	// git-lfs's post-merge hook makes every lockable file in the repository read-only, not just the incoming ones,
+	// unless git-lfs itself took the lock. That includes new files that are only staged.
+	auto UndoMergeHook = [&]()
+	{
+		if (!LockManager)
+		{
+			return;
+		}
+		std::vector<std::string> NewFiles;
+		FGitStatusSnapshot Status;
+		std::string StatusError;
+		if (bStagedChanges && Repository->GetStatus(Status, StatusError))
+		{
+			for (const FGitStatusEntry& Entry : Status.Entries)
+			{
+				if (Entry.Kind == EGitStatusEntryKind::Changed && Entry.IndexState == 'A')
+				{
+					NewFiles.push_back(Entry.Path);
+				}
+			}
+		}
+		LockManager->RestoreWritable(NewFiles);
+	};
 	FGitProcessResult Updated;
 	if (bKeepStaged)
 	{
 		// git merge refuses when anything at all is staged, and the editor stages every new asset.
-		if (!MergeUpstreamKeepingStaged(Out.BlockingPaths, Out.Error))
+		const bool bMerged = MergeUpstreamKeepingStaged(Out.BlockingPaths, Out.Error);
+		UndoMergeHook();
+		if (!bMerged)
 		{
 			ReportReplacedFiles();
 			return Out;
@@ -993,6 +1024,7 @@ FGitWorkflowResult FGitWorkflow::Sync(const std::vector<std::string>& PathsInUse
 		Updated = bFastForward
 			? Repository->RunGit({ "merge", "--ff-only", "-q", "@{upstream}" }, true, Settings.NetworkTimeoutSeconds)
 			: Repository->RunGit({ "merge", "--no-edit", "-q", "@{upstream}" }, true, Settings.NetworkTimeoutSeconds);
+		UndoMergeHook();
 	}
 	if (!bKeepStaged && !Updated.Succeeded())
 	{
