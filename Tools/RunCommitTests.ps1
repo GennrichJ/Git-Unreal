@@ -8,9 +8,8 @@ and push only to throwaway bare repositories next to them. Every repository is d
 ends. Nothing touches this repository, your projects or any real server.
 
 The tests only run when GITUNREAL_TEST_COMMITS=1 is set, and only this script (and CI on its throwaway
-runners) sets it. In other runs they skip. That keeps commits a step a person starts: agents working in
-this project may not create commits. On top of that, the test helper refuses to commit or push outside
-the tests folder.
+runners) sets it. In other runs they skip, so commits are only made on purpose. On top of that, the test
+helper refuses to commit or push outside the tests folder.
 
 First the core tests run (build\Release\GitUnrealTests.exe, built with CMake), then the editor tests.
 

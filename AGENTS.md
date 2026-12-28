@@ -4,7 +4,7 @@ Guide for coding agents and contributors working on Git-Unreal, a Git and Git LF
 
 ## Rules
 
-- **Don't set** `GITUNREAL_TEST_COMMITS` or run `Tools/RunCommitTests.ps1`; ask the user to run it.
+- **Commit tests:** agents may run `Tools/RunCommitTests.ps1`, which commits and pushes only to throwaway repositories. Don't set `GITUNREAL_TEST_COMMITS` any other way, and never commit or push in this repository.
 - **Never weaken a guard that protects the user's work.** When state is unknown, refuse the operation and keep the locks. `Docs/Core.md` lists the guards under `FGitWorkflow` and `FGitLockManager`.
 - **Never run `gitunreal bench` against a real project.** It takes real locks on the server.
 - Read `Docs/Core.md` before changing the core, and `Docs/Provider.md` before changing the editor module. Update them when behavior changes.
@@ -57,7 +57,7 @@ A core change must pass both builds: CMake treats warnings as errors, and Unreal
 
 ## Commit tests
 
-The `GitUnreal.Commit.*` tests commit and push, to throwaway repositories only. They skip unless `GITUNREAL_TEST_COMMITS=1`, so a normal run doesn't cover them. A person runs them with:
+The `GitUnreal.Commit.*` tests commit and push, to throwaway repositories only. They skip unless `GITUNREAL_TEST_COMMITS=1`, so a normal run doesn't cover them. Run them with:
 
 ```
 powershell -ExecutionPolicy Bypass -File Tools/RunCommitTests.ps1
@@ -71,7 +71,7 @@ The script builds and runs both the core and editor tests, then prints a summary
 
 To try Sync and Restart Editor by hand, a person runs `Tools/SyncTrial.ps1`. It sets up a throwaway project under `Saved/SyncTrial`, and commits there.
 
-Put any test that needs history (check-in, sync, revert) under `GitUnreal.Commit` and start it with `SkipUnlessCommitsAllowed`. If you change check-in, sync or revert, say that these tests still need to be run.
+Put any test that needs history (check-in, sync, revert) under `GitUnreal.Commit` and start it with `SkipUnlessCommitsAllowed`. If you change check-in, sync or revert, run these tests, or say that they still need to be run.
 
 In GitHub Actions the core half always runs, for every push, pull request and release, and a skipped test fails the job. The editor half needs Unreal, so only the script runs it.
 
